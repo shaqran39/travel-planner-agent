@@ -194,7 +194,8 @@ button, input { font: inherit; color: inherit; }
 .form { margin-top: 22px; display: grid; gap: 14px; }
 .field { display: grid; gap: 6px; min-width: 0; }
 .field label { font-size: var(--fs-sm); font-weight: 600; }
-.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+/* minmax(0, 1fr): let each box shrink to its column instead of spilling over */
+.field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 
 .input-wrap { position: relative; }
 .input-icon {
@@ -206,7 +207,9 @@ button, input { font: inherit; color: inherit; }
   pointer-events: none;
 }
 .input-wrap input {
+  display: block;
   width: 100%;
+  min-width: 0;
   min-height: var(--tap);
   padding: 10px 12px 10px 42px;
   background: var(--surface);
@@ -219,6 +222,8 @@ button, input { font: inherit; color: inherit; }
 .input-wrap input:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; border-color: var(--focus); }
 .input-wrap input[aria-invalid="true"] { border-color: var(--error); }
 input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: none; }
+/* Date and time boxes: the browser draws its own calendar and clock buttons. */
+.input-wrap--plain input { padding-left: 12px; padding-right: 8px; }
 
 .field__error { color: var(--error); font-size: var(--fs-sm); }
 .hint { margin-top: -6px; font-size: var(--fs-xs); color: var(--text-subtle); }
@@ -515,7 +520,8 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 .tl-node--start { width: 18px; height: 18px; margin: 11px 6px 0; background: var(--surface); border: 3px solid var(--green); }
 .tl-node--end { background: var(--text); }
 .tl-node--end .icon { width: 16px; height: 16px; stroke-width: 2; }
-.tl-item.is-wet .tl-node { background: var(--ochre); }
+/* Ochre only for numbered stops; start and destination keep their colours, as on the map. */
+.tl-item--stop.is-wet .tl-node { background: var(--ochre); }
 
 .tl-body { padding: 6px 0 22px; min-width: 0; }
 

@@ -4,4 +4,3 @@ geocode_cache.json
 __pycache__/
 wiki_cache.json
 overpass_cache.json
-.streamlit/secrets.toml

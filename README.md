@@ -60,11 +60,6 @@ stays in view on the right; on tablets and phones it's one column.
 Only one trip is planned at a time; a second visitor waits for the first.
 What people type is used for the plan and isn't logged by the server.
 
-### The old Streamlit page
-
-`app.py` is the earlier Streamlit version, kept until the new website is
-approved. Run it with `streamlit run app.py`.
-
 ## Try the parts in the terminal
 
 ```powershell

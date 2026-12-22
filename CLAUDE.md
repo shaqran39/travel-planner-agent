@@ -21,7 +21,6 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
 3\. Custom website with a map: a FastAPI server (server.py) that calls
    plan_trip() and streams progress, and a plain HTML/CSS/JavaScript
    front end with a Leaflet map (static/), no build tools.
-   Keep the old Streamlit page (app.py) until the new site is approved.
 
 4\. RAG: descriptions based on Wikivoyage text
 
