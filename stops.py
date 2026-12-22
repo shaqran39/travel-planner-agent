@@ -15,6 +15,7 @@ import json
 import math
 import re
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 import requests
@@ -74,6 +75,21 @@ STOP_WORDS = {"the", "of", "and", "a", "at", "in", "on", "nsw", "act"}
 
 class ServiceBusyError(Exception):
     """A server stayed busy or unreachable after several tries."""
+
+
+def _print_now(message):
+    print(message, flush=True)
+
+
+# Where progress messages go: the terminal, unless someone sets another
+# function (the webpage shows them in its progress box). A ContextVar keeps
+# this setting separate for each visitor's run.
+progress_reporter = ContextVar("progress_reporter", default=_print_now)
+
+
+def say(message):
+    """Report progress."""
+    progress_reporter.get()(message)
 
 
 # ---------- Small helpers ----------
@@ -147,8 +163,7 @@ def _request(method, url, **kwargs):
 
         if attempt < MAX_RETRIES:
             delay = int(retry_after) if retry_after.isdigit() else 10 * 2 ** attempt
-            print(f"  {host} is busy ({problem}). Waiting {delay} s, then trying again...",
-                  flush=True)
+            say(f"  {host} is busy ({problem}). Waiting {delay} s, then trying again...")
             time.sleep(delay)
 
     raise ServiceBusyError(f"{host} is busy or down ({problem}).")
@@ -160,11 +175,11 @@ def _lookup_many(cache_file, prefix, keys, fetch_batch, label, batch_size=BATCH_
     missing = [k for k in keys if prefix + k not in cache]
     batches = range(0, len(missing), batch_size)
     if keys:
-        print(f"{label}: {len(keys) - len(missing)} saved, "
-              f"{len(missing)} to fetch in {len(batches)} request(s).", flush=True)
+        say(f"{label}: {len(keys) - len(missing)} saved, "
+            f"{len(missing)} to fetch in {len(batches)} request(s).")
     for number, i in enumerate(batches, 1):
         batch = missing[i:i + batch_size]
-        print(f"  {label} request {number} of {len(batches)}...", flush=True)
+        say(f"  {label} request {number} of {len(batches)}...")
         found = fetch_batch(batch)
         for k in batch:
             cache[prefix + k] = found.get(k)  # None means "nothing found"
@@ -216,11 +231,11 @@ def _overpass_places(simple):
     key = hashlib.sha256(query.encode()).hexdigest()
     cache = _load(OVERPASS_CACHE)
     if key in cache:
-        print("OpenStreetMap: using saved results.", flush=True)
+        say("OpenStreetMap: using saved results.")
         return cache[key]
 
-    print("OpenStreetMap: asking Overpass for places near the route "
-          "(this can take a minute)...", flush=True)
+    say("OpenStreetMap: asking Overpass for places near the route "
+        "(this can take a minute)...")
     data = _request("POST", OVERPASS_URL, data={"data": query}, timeout=240).json()
     # Overpass reports some problems (like a timeout) inside a normal reply.
     if "runtime error" in data.get("remark", ""):
@@ -378,15 +393,15 @@ def _find_exact_titles(places):
     page titled exactly like the place (50 names per request)."""
     if not places:
         return
-    print(f"Checking {len(places)} unlinked places for a Wikipedia page "
-          f"with the same name...", flush=True)
+    say(f"Checking {len(places)} unlinked places for a Wikipedia page "
+        f"with the same name...")
     exact = _pages([p["name"] for p in places])
     for p in places:
         page = exact.get(p["name"])
         if page and _close_enough(page, p):
             p["title"] = p["name"]
     found = sum(1 for p in places if p["title"])
-    print(f"  Found {found}.", flush=True)
+    say(f"  Found {found}.")
 
 
 def _search_by_name(places):
@@ -395,8 +410,8 @@ def _search_by_name(places):
     page isn't taken by mistake) and its coordinates are close to the place."""
     if not places:
         return
-    print(f"Searching Wikipedia for the {len(places)} most promising "
-          f"places still without a page...", flush=True)
+    say(f"Searching Wikipedia for the {len(places)} most promising "
+        f"places still without a page...")
     hits = _lookup_many(WIKI_CACHE, "search:", sorted({p["name"] for p in places}),
                         _fetch_search, "Wikipedia search", batch_size=1)
     options = {}
@@ -414,7 +429,7 @@ def _search_by_name(places):
                 break
 
     found = sum(1 for p in places if p["title"])
-    print(f"  Found a matching page for {found} of {len(places)}.", flush=True)
+    say(f"  Found a matching page for {found} of {len(places)}.")
 
 
 # ---------- Putting it together ----------
@@ -435,7 +450,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
     section_km = total_km / number_of_stops
 
     simple = simplify(points)
-    print(f"Simplified the route from {len(points)} to {len(simple)} points.", flush=True)
+    say(f"Simplified the route from {len(points)} to {len(simple)} points.")
     lat0 = math.radians(sum(lat for lat, _ in simple) / len(simple))
     simple_xy = [_flat(lat, lon, lat0) for lat, lon in simple]
 
@@ -480,9 +495,9 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
             "distance_from_road_km": _distance_km(lat, lon, *points[nearest]),
             "km_along": along[nearest],
         })
-    print(f"OpenStreetMap: {len(candidates)} named places kept "
-          f"({skipped_closed} closed, disused or private; "
-          f"{skipped_ends} within {skip_km:.0f} km of the start or destination).", flush=True)
+    say(f"OpenStreetMap: {len(candidates)} named places kept "
+        f"({skipped_closed} closed, disused or private; "
+        f"{skipped_ends} within {skip_km:.0f} km of the start or destination).")
 
     # Wikidata-only links -> English Wikipedia titles.
     qids = sorted({c["wikidata"] for c in candidates if not c["title"] and c["wikidata"]})

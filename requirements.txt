@@ -1,2 +1,5 @@
 requests
 tzdata
+streamlit
+folium
+streamlit-folium

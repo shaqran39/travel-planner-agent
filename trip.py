@@ -11,7 +11,7 @@ from datetime import date, datetime, time, timedelta
 import requests
 
 from route import RouteServiceError, ask_for_place, format_duration, get_route
-from stops import ServiceBusyError, find_stops
+from stops import ServiceBusyError, find_stops, say
 from weather import FORECAST_DAYS, WeatherServiceError, describe, get_weather, timezone_at
 
 STOPS_PER_DAY = 4            # 8 is too many for one day
@@ -88,16 +88,31 @@ def ask_departure(zone):
     departure = datetime.combine(day, clock, tzinfo=zone)
     # "Today" means today at the start, which can differ from this computer's date.
     print(f"  Leaving {departure:%A %d %B %Y at %H:%M} ({departure:%Z}, the start's local time).")
-    if departure < now:
-        print(f"\nThat departure ({departure:%a %d %b %Y, %H:%M}) is in the past. "
-              f"Please choose a time from now on.")
+    problem, note = check_departure(departure)
+    if problem:
+        print(f"\n{problem}")
         return None
-    last_forecast_day = now.date() + timedelta(days=FORECAST_DAYS - 1)
-    if day > last_forecast_day:
-        print(f"\nNote: weather forecasts only reach {FORECAST_DAYS} days ahead "
-              f"(up to {last_forecast_day:%a %d %b}). The plan will be made, "
-              f"but it can't include the weather yet.")
+    if note:
+        print(f"\nNote: {note}")
     return departure
+
+
+def check_departure(departure):
+    """Check a departure (a datetime with the start's time zone).
+
+    Returns (problem, note): problem is a reason the trip can't be planned
+    (or None), note is something to tell the user (or None).
+    """
+    now = datetime.now(departure.tzinfo)
+    if departure < now:
+        return (f"That departure ({departure:%a %d %b %Y, %H:%M}) is in the past. "
+                f"Please choose a time from now on."), None
+    last_forecast_day = now.date() + timedelta(days=FORECAST_DAYS - 1)
+    if departure.date() > last_forecast_day:
+        return None, (f"Weather forecasts only reach {FORECAST_DAYS} days ahead "
+                      f"(up to {last_forecast_day:%a %d %b}). The plan will be made, "
+                      f"but it can't include the weather yet.")
+    return None, None
 
 
 # ---------- Working out the times ----------
@@ -201,29 +216,52 @@ def main():
     if departure is None:
         return 1
 
-    route = get_route(start["latitude"], start["longitude"], end["latitude"], end["longitude"])
-    if route is None:
+    plan = plan_trip(start, end, departure)
+    if plan is None:
         print("Sorry, there is no driving route between those places.")
         return 1
-    print(f"\nRoute: {route['distance_km']:.0f} km. Looking for stops...", flush=True)
+    if not plan["rows"]:
+        print("No tourist spots found along this route, so the plan has no stops.")
+    if plan["weather_error"]:
+        print(f"\n{plan['weather_error']} The plan is shown without weather.")
+    show_timetable(start, end, plan["route"], departure, plan["rows"], plan["arrival"],
+                   plan["totals"], plan["weather"])
+    return 0
+
+
+def plan_trip(start, end, departure):
+    """Plan the day: route, stops, times and weather.
+
+    start and end are results of geocode(); departure is a datetime with the
+    start's time zone. Returns None if there is no driving route, otherwise
+    a dict with "route", "rows" (one per stop, see plan_times), "arrival",
+    "totals", "weather" (start, each stop, destination; None if unavailable)
+    and "weather_error" (a message, or None).
+    Progress messages go through stops.say().
+    """
+    say("Getting the driving route...")
+    route = get_route(start["latitude"], start["longitude"], end["latitude"], end["longitude"])
+    if route is None:
+        return None
+    say(f"Route: {route['distance_km']:.0f} km. Looking for stops...")
 
     stops = find_stops(route["points"], number_of_stops=STOPS_PER_DAY)["best"]
-    if not stops:
-        print("No tourist spots found along this route, so the plan has no stops.")
     rows, arrival, totals = plan_times(route, stops, departure)
 
     # Weather for the start, every stop and the destination, in one request.
+    say("Getting the weather forecast...")
     places = ([{**start, "arrival": departure}]
               + [{**r["stop"], "arrival": r["arrive_at"]} for r in rows]
               + [{**end, "arrival": arrival}])
+    weather_error = None
     try:
         weather = get_weather(places)
     except WeatherServiceError as error:
-        print(f"\n{error} The plan is shown without weather.")
+        weather_error = str(error)
         weather = [None] * len(places)
 
-    show_timetable(start, end, route, departure, rows, arrival, totals, weather)
-    return 0
+    return {"route": route, "rows": rows, "arrival": arrival, "totals": totals,
+            "weather": weather, "weather_error": weather_error}
 
 
 if __name__ == "__main__":

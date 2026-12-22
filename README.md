@@ -8,8 +8,8 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 
 ## Status
 
-Stages 1 and 2 are done: places, the driving route, stops along the way and
-the weather, shown as a timetable in the terminal. Next: a webpage with a map.
+Stages 1 to 3 are done: places, the driving route, stops along the way, the
+weather, and a webpage with a map. Next: descriptions from Wikivoyage (RAG).
 
 ## Setup (Windows, PowerShell)
 
@@ -19,7 +19,29 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-## Try it
+## Run the webpage
+
+```powershell
+streamlit run app.py
+```
+
+Your browser opens the planner. Type a start and a destination, pick a date
+and a departure time, and press **Plan my trip**. A box shows live progress
+while it works (a new trip can take a few minutes; trips planned before are
+quicker). Then you see:
+
+- the matched addresses, so you can check they're the right places
+- the distance, driving time and length of the whole day
+- a map with the route and numbered stops (orange ones may be wet)
+- a card for each stop: arrival time, name, description, indoor or outdoor,
+  the weather with an icon, and a link to Wikipedia
+- the destination and its weather, plus how the times are worked out
+
+Stops where rain or storms are likely are highlighted. The plan stays on
+screen while you move the map or open sections. Press Ctrl+C in PowerShell
+to stop the webpage.
+
+## Try the parts in the terminal
 
 ```powershell
 python geocode.py

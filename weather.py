@@ -116,12 +116,45 @@ def get_weather(places):
         temperature, rain_chance, wind, code = values
         result.update({
             "available": True,
+            "code": code,
             "temperature_c": round(temperature),
             "rain_chance_percent": rain_chance,
             "wind_kmh": round(wind),
             "description": WEATHER_WORDS.get(code, f"weather code {code}"),
         })
     return results
+
+
+RAIN_LIKELY_PERCENT = 50       # this chance of rain or more counts as "likely"
+STORM_CODES = {95, 96, 99}
+WET_CODES = set(range(51, 68)) | set(range(80, 83))  # drizzle, rain, showers
+
+
+def weather_icon(weather):
+    """A small picture (emoji) for one result of get_weather."""
+    if not weather or not weather["available"]:
+        return "❔"
+    code = weather["code"]
+    if code in STORM_CODES:
+        return "⛈️"
+    if code in WET_CODES:
+        return "🌧️"
+    if 71 <= code <= 77 or code in (85, 86):
+        return "🌨️"
+    if code in (45, 48):
+        return "🌫️"
+    return {0: "☀️", 1: "🌤️", 2: "⛅"}.get(code, "☁️")
+
+
+def rain_likely(weather):
+    """'storm', 'rain' or None, for one result of get_weather."""
+    if not weather or not weather["available"]:
+        return None
+    if weather["code"] in STORM_CODES:
+        return "storm"
+    if weather["code"] in WET_CODES or weather["rain_chance_percent"] >= RAIN_LIKELY_PERCENT:
+        return "rain"
+    return None
 
 
 def describe(weather):
