@@ -85,8 +85,8 @@ def format_duration(minutes):
 
 def ask_for_place(label):
     """Ask the user for a place and geocode it. Returns the result or None."""
-    # Windows can add an invisible "???" marker to the start; remove it.
-    text = input(f"{label}: ").replace("???", "").strip()
+    # Windows can add an invisible marker (\ufeff) to the start; remove it.
+    text = input(f"{label}: ").replace("\ufeff", "").strip()
     if not text:
         print(f"No {label.lower()} entered.")
         return None

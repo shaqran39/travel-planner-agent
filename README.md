@@ -8,7 +8,8 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 
 ## Status
 
-Stage 1 (in progress): turning place names into coordinates.
+Stages 1 and 2 are done: places, the driving route, stops along the way and
+the weather, shown as a timetable in the terminal. Next: a webpage with a map.
 
 ## Setup (Windows, PowerShell)
 
@@ -51,6 +52,36 @@ progress while it runs. A new trip takes two to four minutes; answers are saved
 in `overpass_cache.json` and `wiki_cache.json` (not uploaded to GitHub), so
 repeat runs take a few seconds.
 
+```powershell
+python weather.py
+```
+
+A quick check that the weather works: prints the forecast for two places two
+hours from now. Other scripts use its `get_weather` function, which takes a
+list of places with arrival times and asks Open-Meteo about all of them in one
+request. For each place it gives the temperature, the chance of rain, the wind
+and a plain description such as "light rain", in that place's local time.
+
+```powershell
+python trip.py
+```
+
+The whole day trip. Type a start, a destination, a date (`today`, `tomorrow`,
+`23/12/2026` or `2026-12-23`) and a departure time (`8:00`, `8 AM` or `14:30`).
+"Today" and "tomorrow" mean the date at the start, which can differ from your
+computer's date if you're in another time zone. The script picks 4 stops spread
+along the drive and prints a timetable: each stop's arrival and leaving time,
+whether it's indoor or outdoor, and the weather there, then the arrival at the
+destination. A last line checks that the times add up.
+
+How arrival times are estimated:
+- Driving: the route's driving time, shared out by how far along the route each stop is.
+- Detours: 10 minutes per stop plus 3 minutes per km the stop is off the main road.
+- 45 minutes at each stop.
+
+A date in the past is refused. For dates more than 16 days ahead the plan is
+still made, but it says clearly that there is no forecast yet.
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
@@ -75,4 +106,8 @@ repeat runs take a few seconds.
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
   a User-Agent with the app's name and its GitHub page as contact, one request
   at a time, waiting when asked to slow down, and a local cache.
-- Weather: [Open-Meteo](https://open-meteo.com/).
+- Weather: [Weather data by Open-Meteo.com](https://open-meteo.com/), licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Free for non-commercial use;
+  we follow its [terms](https://open-meteo.com/en/terms): two requests per trip (a
+  small one for the start's time zone, then one for every place's weather), well
+  under 10,000 requests a day, and no API key needed.
