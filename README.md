@@ -44,8 +44,10 @@ python stops.py
 
 Type a start and a destination. The script finds tourist spots within about
 10 km of the route in OpenStreetMap, ranks them by Wikipedia page views, and
-lists the best 8, spread along the drive, in driving order. It prints its
-progress while it runs. A new trip takes one to two minutes; answers are saved
+lists the best 8, spread along the drive, in driving order, plus a shortlist
+of up to 3 options per section (each marked indoor, outdoor or unknown).
+Places within 10 km of the start or destination are skipped. It prints its
+progress while it runs. A new trip takes two to four minutes; answers are saved
 in `overpass_cache.json` and `wiki_cache.json` (not uploaded to GitHub), so
 repeat runs take a few seconds.
 
