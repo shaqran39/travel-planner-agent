@@ -9,7 +9,7 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 ## Status
 
 Stages 1 to 3 are done: places, the driving route, stops along the way, the
-weather, and a webpage with a map. Next: descriptions from Wikivoyage (RAG).
+weather, and a website with a map. Next: descriptions from Wikivoyage (RAG).
 
 ## Setup (Windows, PowerShell)
 
@@ -19,27 +19,51 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-## Run the webpage
+## Run the website
 
 ```powershell
-streamlit run app.py
+.venv\Scripts\Activate.ps1
+uvicorn server:app --port 8000
 ```
 
-Your browser opens the planner. Type a start and a destination, pick a date
-and a departure time, and press **Plan my trip**. A box shows live progress
-while it works (a new trip can take a few minutes; trips planned before are
-quicker). Then you see:
+Then open <http://localhost:8000> in your browser. Press Ctrl+C in PowerShell
+to stop the server.
+
+Type a start and a destination, pick a date and a departure time, and press
+**Plan my trip**. While it works you see live progress in four steps (a new
+route can take a few minutes; routes planned before are much quicker). Then:
 
 - the matched addresses, so you can check they're the right places
 - the distance, driving time and length of the whole day
-- a map with the route and numbered stops (orange ones may be wet)
-- a card for each stop: arrival time, name, description, indoor or outdoor,
-  the weather with an icon, and a link to Wikipedia
-- the destination and its weather, plus how the times are worked out
+- a map with the route and numbered stops, always opening on the whole route
+  (orange stops may be wet)
+- a timeline of the day: arrival times, each stop's description, indoor or
+  outdoor, the weather with an icon, a rain warning where rain or storms are
+  likely, and a link to Wikipedia; then the destination and its weather
 
-Stops where rain or storms are likely are highlighted. The plan stays on
-screen while you move the map or open sections. Press Ctrl+C in PowerShell
-to stop the webpage.
+Selecting a stop in the timeline highlights it on the map, and the other way
+round. On a wide screen the form and timeline are on the left and the map
+stays in view on the right; on tablets and phones it's one column.
+
+### How the website and server talk
+
+1. The browser sends the form to `POST /api/plan` as JSON:
+   `{"start", "destination", "date", "time"}`.
+2. The server (`server.py`) plans the trip with `plan_from_text()` from
+   `trip.py`, in a separate thread so it can keep talking while it works.
+3. The answer is streamed back as one JSON message per line:
+   `{"type": "progress", ...}` messages while it works, then one
+   `{"type": "result", "trip": {...}}` (or `{"type": "error", ...}`).
+4. `static/app.js` reads each line as it arrives, updates the progress steps,
+   and finally draws the timeline and the map.
+
+Only one trip is planned at a time; a second visitor waits for the first.
+What people type is used for the plan and isn't logged by the server.
+
+### The old Streamlit page
+
+`app.py` is the earlier Streamlit version, kept until the new website is
+approved. Run it with `streamlit run app.py`.
 
 ## Try the parts in the terminal
 
@@ -128,6 +152,11 @@ still made, but it says clearly that there is no forecast yet.
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
   a User-Agent with the app's name and its GitHub page as contact, one request
   at a time, waiting when asked to slow down, and a local cache.
+- Map display: [Leaflet](https://leafletjs.com/) (BSD licence), loaded from unpkg,
+  with OpenStreetMap map tiles under the
+  [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
+- Font: [Figtree](https://fonts.google.com/specimen/Figtree) from Google Fonts
+  (SIL Open Font License).
 - Weather: [Weather data by Open-Meteo.com](https://open-meteo.com/), licensed under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Free for non-commercial use;
   we follow its [terms](https://open-meteo.com/en/terms): two requests per trip (a

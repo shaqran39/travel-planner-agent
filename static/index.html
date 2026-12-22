@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Australian Road Trip Planner</title>
+  <meta name="description" content="Plan a day trip by car in Australia, with the best stops along the way, arrival times and the weather at every stop.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f5a48' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='19' r='2'/%3E%3Ccircle cx='18' cy='5' r='2'/%3E%3Cpath d='M8 19h8.5a3.5 3.5 0 0 0 0-7h-9a3.5 3.5 0 0 1 0-7H16'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <!-- Line icons, drawn once and reused with <use href="#i-..."> -->
+  <svg class="icon-sprite" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h8.5a3.5 3.5 0 0 0 0-7h-9a3.5 3.5 0 0 1 0-7H16"/></symbol>
+      <symbol id="i-start" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/></symbol>
+      <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+      <symbol id="i-car" viewBox="0 0 24 24"><path d="M4 16.5v-4.3l2.1-4.9A1.6 1.6 0 0 1 7.6 6.3h8.8a1.6 1.6 0 0 1 1.5 1L20 12.2v4.3z"/><path d="M4 12.2h16"/><path d="M6.5 16.5v2M17.5 16.5v2"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+      <symbol id="i-partly-cloudy" viewBox="0 0 24 24"><path d="M8 2.5v1.5M2.5 8H4M4.1 4.1l1 1M11.9 4.1l-1 1"/><path d="M5.3 10.6a3 3 0 0 1 5.3-3.3"/><path d="M9 20h8a3.5 3.5 0 0 0 .4-7A5 5 0 0 0 8 12.5 3.8 3.8 0 0 0 9 20z"/></symbol>
+      <symbol id="i-cloudy" viewBox="0 0 24 24"><path d="M7 19h10a4 4 0 0 0 .5-8A6 6 0 0 0 6.2 10.2 4.4 4.4 0 0 0 7 19z"/></symbol>
+      <symbol id="i-fog" viewBox="0 0 24 24"><path d="M7 14h10a3.5 3.5 0 0 0 .4-7A5.5 5.5 0 0 0 6.6 6.6 3.7 3.7 0 0 0 7 14z"/><path d="M4 17.5h16M7 21h10"/></symbol>
+      <symbol id="i-rain" viewBox="0 0 24 24"><path d="M7 15h10a3.5 3.5 0 0 0 .4-7A5.5 5.5 0 0 0 6.6 7.6 3.7 3.7 0 0 0 7 15z"/><path d="M8.5 18l-1 2.5M12.5 18l-1 2.5M16.5 18l-1 2.5"/></symbol>
+      <symbol id="i-storm" viewBox="0 0 24 24"><path d="M7 15h10a3.5 3.5 0 0 0 .4-7A5.5 5.5 0 0 0 6.6 7.6 3.7 3.7 0 0 0 7 15z"/><path d="M12.5 13l-2 4h3l-2 4"/></symbol>
+      <symbol id="i-snow" viewBox="0 0 24 24"><path d="M7 15h10a3.5 3.5 0 0 0 .4-7A5.5 5.5 0 0 0 6.6 7.6 3.7 3.7 0 0 0 7 15z"/><path d="M8 19h.01M12 20.5h.01M16 19h.01"/></symbol>
+      <symbol id="i-unknown" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.3a2.4 2.4 0 1 1 3.3 2.2c-.6.3-1 .8-1 1.5v.5"/><path d="M12 16.5h.01"/></symbol>
+      <symbol id="i-droplet" viewBox="0 0 24 24"><path d="M12 3.5s5.5 6 5.5 10a5.5 5.5 0 0 1-11 0c0-4 5.5-10 5.5-10z"/></symbol>
+      <symbol id="i-wind" viewBox="0 0 24 24"><path d="M3 9h10.5a2.5 2.5 0 1 0-2.5-2.5"/><path d="M3 13h15a2.5 2.5 0 1 1-2.5 2.5"/><path d="M3 17h6"/></symbol>
+      <symbol id="i-indoor" viewBox="0 0 24 24"><path d="M4 20.5V9l8-5 8 5v11.5"/><path d="M9.5 20.5V15h5v5.5"/><path d="M2.5 20.5h19"/></symbol>
+      <symbol id="i-outdoor" viewBox="0 0 24 24"><path d="M12 21v-4"/><path d="M12 3l5 7h-2.5l3.5 5H6l3.5-5H7z"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.2h.01"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.8h.01"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.5 8.5"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    </defs>
+  </svg>
+
+  <a class="skip-link" href="#trip">Skip to the itinerary</a>
+
+  <div class="layout">
+    <!-- 1. The form -->
+    <section class="panel panel--form" aria-labelledby="form-title">
+      <div class="brand">
+        <svg class="icon brand__icon" aria-hidden="true"><use href="#i-route"/></svg>
+        <span>Road Trip Planner</span>
+        <span class="brand__tag">Australia</span>
+      </div>
+      <h1 id="form-title" class="title">Plan a day on the road</h1>
+      <p class="lede">The best stops along your drive, with arrival times and the weather at each one.</p>
+
+      <form id="trip-form" class="form" novalidate>
+        <div class="field" data-field="start">
+          <label for="start">Start</label>
+          <div class="input-wrap">
+            <svg class="icon input-icon" aria-hidden="true"><use href="#i-start"/></svg>
+            <input id="start" name="start" type="text" autocomplete="off" maxlength="200"
+                   placeholder="Address, town or landmark" required aria-describedby="start-error">
+          </div>
+          <p class="field__error" id="start-error" hidden></p>
+        </div>
+
+        <div class="field" data-field="destination">
+          <label for="destination">Destination</label>
+          <div class="input-wrap">
+            <svg class="icon input-icon" aria-hidden="true"><use href="#i-flag"/></svg>
+            <input id="destination" name="destination" type="text" autocomplete="off" maxlength="200"
+                   placeholder="Address, town or landmark" required aria-describedby="destination-error">
+          </div>
+          <p class="field__error" id="destination-error" hidden></p>
+        </div>
+
+        <div class="field-row">
+          <div class="field" data-field="date">
+            <label for="date">Date</label>
+            <div class="input-wrap">
+              <svg class="icon input-icon" aria-hidden="true"><use href="#i-calendar"/></svg>
+              <input id="date" name="date" type="date" required aria-describedby="date-error">
+            </div>
+            <p class="field__error" id="date-error" hidden></p>
+          </div>
+          <div class="field" data-field="time">
+            <label for="time">Leave at</label>
+            <div class="input-wrap">
+              <svg class="icon input-icon" aria-hidden="true"><use href="#i-clock"/></svg>
+              <input id="time" name="time" type="time" value="08:00" step="900" required aria-describedby="time-error">
+            </div>
+            <p class="field__error" id="time-error" hidden></p>
+          </div>
+        </div>
+        <p class="hint">Times are local to the start.</p>
+
+        <button class="button button--primary" id="plan-button" type="submit">
+          <span class="button__label">Plan my trip</span>
+        </button>
+      </form>
+    </section>
+
+    <!-- 2. The map -->
+    <section class="map-area" aria-label="Map of the route">
+      <div id="map" class="map"></div>
+      <button class="map-fit" id="map-fit" type="button" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg>
+        <span>Whole route</span>
+      </button>
+      <div class="map-overlay" id="map-overlay">
+        <p class="map-overlay__text" id="map-overlay-text">Your route will appear here.</p>
+      </div>
+    </section>
+
+    <!-- 3. The itinerary, in one of four states -->
+    <section class="panel panel--trip" id="trip" tabindex="-1" aria-label="Itinerary">
+      <div class="state state--empty" id="state-empty">
+        <svg class="icon state__icon" aria-hidden="true"><use href="#i-route"/></svg>
+        <h2 class="state__title">Your itinerary will appear here</h2>
+        <ul class="feature-list">
+          <li><svg class="icon" aria-hidden="true"><use href="#i-flag"/></svg>Four of the best stops, spread along the drive</li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Arrival times, with 45 minutes at each stop</li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-partly-cloudy"/></svg>The weather when you get there, with rain warnings</li>
+        </ul>
+      </div>
+
+      <div class="state state--loading" id="state-loading" hidden>
+        <h2 class="state__title">Planning your trip</h2>
+        <p class="state__text">A new route can take a few minutes. Routes planned before are much quicker.</p>
+        <div class="progress-bar" aria-hidden="true"><span></span></div>
+        <ol class="steps" id="steps">
+          <li data-step="places">Finding your start and destination</li>
+          <li data-step="route">Getting the driving route</li>
+          <li data-step="stops">Choosing stops along the way</li>
+          <li data-step="weather">Checking the weather</li>
+        </ol>
+        <p class="progress-detail" id="progress-detail" aria-live="polite"></p>
+      </div>
+
+      <div class="state state--error" id="state-error" hidden role="alert">
+        <svg class="icon state__icon" aria-hidden="true"><use href="#i-alert"/></svg>
+        <h2 class="state__title">We couldn't plan this trip</h2>
+        <p class="state__text" id="error-message"></p>
+        <button class="button button--secondary" id="error-retry" type="button">Change the trip</button>
+      </div>
+
+      <div class="state state--result" id="state-result" hidden></div>
+    </section>
+
+    <footer class="credits">
+      <p><strong>Data sources.</strong>
+        Places, roads and map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> (ODbL),
+        found with <a href="https://nominatim.openstreetmap.org/">Nominatim</a> and
+        <a href="https://overpass-api.de/">Overpass</a>.
+        Driving routes by <a href="https://project-osrm.org/">OSRM</a>.
+        Popularity and descriptions from <a href="https://en.wikipedia.org/">Wikipedia</a>
+        (<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>) and
+        <a href="https://www.wikidata.org/">Wikidata</a> (CC0).
+        <a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a>
+        (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
+        Map display with <a href="https://leafletjs.com/">Leaflet</a>.
+      </p>
+    </footer>
+  </div>
+</body>
+</html>

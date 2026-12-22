@@ -1,5 +1,7 @@
 requests
 tzdata
+fastapi
+uvicorn
 streamlit
 folium
 streamlit-folium

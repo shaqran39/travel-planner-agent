@@ -111,9 +111,28 @@ def geocode(text):
             "latitude": float(place["lat"]),
             "longitude": float(place["lon"]),
             "address": place["display_name"],
+            "label": short_label(place, prefer_street=starts_with_number),
             "approximate": approximate,
         }
     return None
+
+
+def short_label(place, prefer_street=False):
+    """A short name for a Nominatim match, for labels like "Leave ...".
+
+    A landmark's own name if it has one, otherwise the number and street
+    ("10 Example Street"), otherwise the first part of the full address.
+    If prefer_street is True (a street number was typed), the number and
+    street come first, even when the building has a name.
+    """
+    address = place.get("address", {})
+    name = (place.get("name") or "").strip()
+    street = " ".join(part for part in (address.get("house_number"), address.get("road")) if part)
+    if prefer_street and address.get("house_number") and street:
+        return street
+    if name and name != address.get("road"):
+        return name
+    return street or name or place["display_name"].split(",")[0]
 
 
 if __name__ == "__main__":

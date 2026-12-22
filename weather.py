@@ -130,20 +130,27 @@ STORM_CODES = {95, 96, 99}
 WET_CODES = set(range(51, 68)) | set(range(80, 83))  # drizzle, rain, showers
 
 
-def weather_icon(weather):
-    """A small picture (emoji) for one result of get_weather."""
+def weather_kind(weather):
+    """One word for the kind of weather, for choosing a picture:
+    clear, partly-cloudy, cloudy, fog, rain, storm, snow or unknown."""
     if not weather or not weather["available"]:
-        return "❔"
+        return "unknown"
     code = weather["code"]
     if code in STORM_CODES:
-        return "⛈️"
+        return "storm"
     if code in WET_CODES:
-        return "🌧️"
+        return "rain"
     if 71 <= code <= 77 or code in (85, 86):
-        return "🌨️"
+        return "snow"
     if code in (45, 48):
-        return "🌫️"
-    return {0: "☀️", 1: "🌤️", 2: "⛅"}.get(code, "☁️")
+        return "fog"
+    return {0: "clear", 1: "partly-cloudy", 2: "partly-cloudy"}.get(code, "cloudy")
+
+
+def weather_icon(weather):
+    """A small picture (emoji) for one result of get_weather."""
+    return {"storm": "⛈️", "rain": "🌧️", "snow": "🌨️", "fog": "🌫️", "clear": "☀️",
+            "partly-cloudy": "🌤️", "cloudy": "☁️"}.get(weather_kind(weather), "❔")
 
 
 def rain_likely(weather):

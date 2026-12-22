@@ -179,7 +179,7 @@ def show_plan(result):
 
     with st.container(border=True):
         st.markdown(f"**{clock_text(result['departure'], w_start, home)} · "
-                    f"Leave {result['start']['address'].split(',')[0]}**")
+                    f"Leave {result['start']['label']}**")
         show_weather(w_start)
 
     for number, (row, weather) in enumerate(zip(result["rows"], w_stops), 1):
@@ -197,7 +197,7 @@ def show_plan(result):
 
     with st.container(border=True):
         st.markdown(f"**{clock_text(result['arrival'], w_end, home)} · "
-                    f"Arrive at {result['end']['address'].split(',')[0]}**")
+                    f"Arrive at {result['end']['label']}**")
         show_weather(w_end)
 
     with st.expander("How the times are worked out"):

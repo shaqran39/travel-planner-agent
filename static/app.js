@@ -1,0 +1,514 @@
+/* Australian Road Trip Planner: the browser side.
+
+   1. The form sends the trip to the server (POST /api/plan).
+   2. The server answers one JSON message per line: progress messages while
+      it works, then the finished trip (or an error).
+   3. We draw the trip as a timeline and on the Leaflet map.
+
+   Everything that comes from outside (place names, descriptions, addresses)
+   is put on the page with textContent, never as HTML. */
+
+"use strict";
+
+const AUSTRALIA = [[-43.8, 112.9], [-10.5, 153.8]];
+const STEP_ORDER = ["places", "route", "stops", "weather"];
+const WIDE_SCREEN = window.matchMedia("(min-width: 1024px)");
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const $ = (id) => document.getElementById(id);
+const form = $("trip-form");
+const planButton = $("plan-button");
+const states = {
+  empty: $("state-empty"),
+  loading: $("state-loading"),
+  error: $("state-error"),
+  result: $("state-result"),
+};
+
+let map = null;
+let routeLayer = null;      // everything drawn for the current trip
+let tripBounds = null;
+let markers = new Map();    // stop number -> Leaflet marker
+let currentRequest = null;  // so a new search can cancel the old one
+
+/* ---------- Small helpers for building the page safely ---------- */
+
+/* el("p", {class: "x"}, "text", otherElement) -> <p class="x">text…</p>
+   Strings become text, never HTML. */
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value === null || value === undefined || value === false) continue;
+    node.setAttribute(name, value === true ? "" : String(value));
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function icon(name, extraClass = "") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", `icon ${extraClass}`.trim());
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function duration(minutes) {
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  if (!hours) return `${mins} min`;
+  return mins ? `${hours} h ${mins} min` : `${hours} h`;
+}
+
+/* Only allow normal web links (never "javascript:" and the like). */
+function safeUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/* ---------- Page states ---------- */
+
+function showState(name) {
+  for (const [key, node] of Object.entries(states)) node.hidden = key !== name;
+}
+
+function setOverlay(text) {
+  const overlay = $("map-overlay");
+  overlay.hidden = !text;
+  $("map-overlay-text").textContent = text || "";
+}
+
+/* ---------- The map ---------- */
+
+function setUpMap() {
+  if (!window.L) {
+    setOverlay("The map couldn't load. Check your internet connection and reload the page.");
+    return;
+  }
+  map = L.map("map", { zoomSnap: 0.25, scrollWheelZoom: true });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+  }).addTo(map);
+  map.fitBounds(AUSTRALIA);
+
+  $("map-fit").addEventListener("click", fitTrip);
+  // Keep the map the right size when the window or phone rotates.
+  window.addEventListener("resize", () => map.invalidateSize());
+}
+
+function fitTrip() {
+  if (map && tripBounds) map.fitBounds(tripBounds, { padding: [48, 48] });
+}
+
+function markerIcon(className, content) {
+  return L.divIcon({
+    className: `marker ${className}`,
+    html: `<span class="marker__dot">${content}</span>`, // only our own numbers and icons
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -16],
+  });
+}
+
+function drawTrip(trip) {
+  if (!map) return;
+  if (routeLayer) routeLayer.remove();
+  markers = new Map();
+  routeLayer = L.layerGroup().addTo(map);
+
+  L.polyline(trip.route, { color: "#1f5a48", weight: 5, opacity: 0.9 }).addTo(routeLayer);
+
+  const startMarker = L.marker([trip.start.lat, trip.start.lon], {
+    icon: markerIcon("marker--start", ""),
+    title: `Start: ${trip.start.label}`,
+    keyboard: false,
+  }).addTo(routeLayer);
+  startMarker.bindTooltip(el("span", {}, `Leave ${trip.start.label}, ${trip.start.time}`));
+
+  const endMarker = L.marker([trip.end.lat, trip.end.lon], {
+    icon: markerIcon("marker--end", flagSvg()),
+    title: `Destination: ${trip.end.label}`,
+    keyboard: false,
+  }).addTo(routeLayer);
+  endMarker.bindTooltip(el("span", {}, `Arrive at ${trip.end.label}, ${trip.end.time}`));
+
+  for (const stop of trip.stops) {
+    const wet = stop.weather.wet ? " marker--wet" : "";
+    const marker = L.marker([stop.lat, stop.lon], {
+      icon: markerIcon(`marker--stop${wet}`, String(Number(stop.number))),
+      title: `Stop ${stop.number}: ${stop.name}, ${stop.arrive}`, // Leaflet sets this as text
+      riseOnHover: true,
+    }).addTo(routeLayer);
+    marker.bindTooltip(el("span", {}, `${stop.number}. ${stop.name}`), { direction: "top", offset: [0, -14] });
+    marker.bindPopup(() => popupFor(stop));
+    marker.on("click", () => selectStop(stop.number, "map"));
+    // Leaflet turns Enter into a click; let the space bar do the same.
+    marker.getElement()?.addEventListener("keydown", (event) => {
+      if (event.key === " ") {
+        event.preventDefault();
+        marker.fire("click");
+        marker.openPopup();
+      }
+    });
+    markers.set(stop.number, marker);
+  }
+
+  const points = trip.route.concat(trip.stops.map((s) => [s.lat, s.lon]),
+    [[trip.start.lat, trip.start.lon], [trip.end.lat, trip.end.lon]]);
+  tripBounds = L.latLngBounds(points);
+  map.invalidateSize();
+  fitTrip();
+  $("map-fit").hidden = false;
+}
+
+function flagSvg() {
+  return '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px;stroke-width:2.2"><use href="#i-flag"/></svg>';
+}
+
+function popupFor(stop) {
+  const button = el("button", { class: "popup__link", type: "button" }, "See this stop in the plan");
+  button.addEventListener("click", () => {
+    const item = document.querySelector(`[data-stop="${stop.number}"]`);
+    if (item) {
+      item.scrollIntoView({ behavior: "smooth", block: "center" });
+      item.querySelector(".tl-select")?.focus({ preventScroll: true });
+    }
+  });
+  return el("div", {},
+    el("div", { class: "popup__time" }, `Arrive ${stop.arrive}`),
+    el("div", { class: "popup__name" }, `${stop.number}. ${stop.name}`),
+    button);
+}
+
+/* ---------- Selecting a stop (timeline <-> map) ---------- */
+
+function selectStop(number, from) {
+  for (const item of document.querySelectorAll(".tl-item[data-stop]")) {
+    const selected = Number(item.dataset.stop) === number;
+    item.classList.toggle("is-selected", selected);
+    item.querySelector(".tl-select").setAttribute("aria-pressed", String(selected));
+  }
+  for (const [n, marker] of markers) {
+    const node = marker.getElement();
+    if (node) node.classList.toggle("is-selected", n === number);
+    if (n === number) marker.setZIndexOffset(1000);
+    else marker.setZIndexOffset(0);
+  }
+
+  const marker = markers.get(number);
+  if (from === "list" && marker && map) {
+    map.panInside(marker.getLatLng(), { padding: [60, 60] });
+  }
+  if (from === "map" && WIDE_SCREEN.matches) {
+    // On a wide screen the list is beside the map, so bring the stop into view.
+    document.querySelector(`[data-stop="${number}"]`)
+      ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+/* ---------- Drawing the itinerary ---------- */
+
+/* The server's weather kinds -> our icon names. */
+const WEATHER_ICONS = {
+  clear: "sun", "partly-cloudy": "partly-cloudy", cloudy: "cloudy", fog: "fog",
+  rain: "rain", storm: "storm", snow: "snow",
+};
+const weatherIcon = (kind) => icon(WEATHER_ICONS[kind] || "unknown");
+
+function weatherBlock(weather) {
+  if (!weather.available) {
+    return el("div", { class: "weather weather--none" },
+      el("span", { class: "weather__main" }, icon("unknown"), "No forecast"),
+      el("span", {}, weather.reason ? `(${weather.reason})` : ""));
+  }
+  return el("div", { class: "weather" },
+    el("span", { class: "weather__main" }, weatherIcon(weather.kind),
+      `${weather.temperature_c}°C, ${weather.description}`),
+    el("span", { class: "weather__extra" }, icon("droplet"),
+      el("span", { class: "visually-hidden" }, "Chance of rain "), `${weather.rain_chance_percent}%`),
+    el("span", { class: "weather__extra" }, icon("wind"),
+      el("span", { class: "visually-hidden" }, "Wind "), `${weather.wind_kmh} km/h`));
+}
+
+function rainWarning(weather) {
+  if (weather.wet === "storm") {
+    return el("p", { class: "rain-warning" }, icon("storm"),
+      "Storms likely here. Consider an indoor stop or a shorter visit.");
+  }
+  if (weather.wet === "rain") {
+    return el("p", { class: "rain-warning" }, icon("rain"),
+      "Rain likely here. Pack a raincoat or umbrella.");
+  }
+  return null;
+}
+
+function settingTag(setting) {
+  if (setting === "indoor") return el("span", { class: "tag" }, icon("indoor"), "Indoor");
+  if (setting === "outdoor") return el("span", { class: "tag" }, icon("outdoor"), "Outdoor");
+  return el("span", { class: "tag" }, icon("unknown"), "Indoor or outdoor not known");
+}
+
+function timeCell(text) {
+  // "09:15" or "09:15 AEST" (when the zone differs from the start's)
+  const [clock, zone] = text.split(" ");
+  return el("div", { class: "tl-time" }, el("time", {}, clock), zone ? el("small", {}, zone) : null);
+}
+
+function legRow(driveMinutes, detourMinutes) {
+  const parts = [`${duration(driveMinutes)} drive`];
+  if (detourMinutes) parts.push(`${detourMinutes} min detour`);
+  return el("li", { class: "tl-leg", "aria-hidden": "true" },
+    el("div", { class: "tl-leg__text" }, icon("car"), parts.join(" · ")));
+}
+
+function placeItem(kind, place) {
+  const isStart = kind === "start";
+  const wet = place.weather.wet ? " is-wet" : "";
+  return el("li", { class: `tl-item tl-item--${kind}${wet}` },
+    timeCell(place.time),
+    el("div", { class: `tl-node tl-node--${kind}` }, isStart ? null : icon("flag")),
+    el("div", { class: "tl-body tl-plain" },
+      el("h3", { class: "tl-name" }, isStart ? `Leave ${place.label}` : `Arrive at ${place.label}`),
+      weatherBlock(place.weather),
+      rainWarning(place.weather)));
+}
+
+function stopItem(stop) {
+  const wet = stop.weather.wet ? " is-wet" : "";
+  const select = el("button", { class: "tl-select", type: "button", "aria-pressed": "false" },
+    el("span", { class: "tl-name" }, stop.name),
+    el("span", { class: "tl-desc" }, stop.description));
+  select.addEventListener("click", () => selectStop(stop.number, "list"));
+
+  const url = safeUrl(stop.url);
+  const link = url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer" },
+    `Read more on ${stop.link_name}`, icon("external"),
+    el("span", { class: "visually-hidden" }, " (opens in a new tab)")) : null;
+
+  return el("li", { class: `tl-item tl-item--stop${wet}`, "data-stop": stop.number },
+    timeCell(stop.arrive),
+    el("div", { class: "tl-node", "aria-hidden": "true" }, String(stop.number)),
+    el("div", { class: "tl-body" },
+      el("h3", { class: "visually-hidden" }, `Stop ${stop.number}: ${stop.name}`),
+      select,
+      el("div", { class: "tags" }, settingTag(stop.setting),
+        el("span", { class: "tag" }, icon("clock"), `Stay ${stop.stay_minutes} min, leave ${stop.leave}`)),
+      weatherBlock(stop.weather),
+      rainWarning(stop.weather),
+      el("div", { class: "tl-meta" },
+        el("span", {}, `${stop.distance_from_road_km} km off the main road`),
+        link)));
+}
+
+function renderTrip(trip) {
+  const result = states.result;
+  result.replaceChildren();
+
+  const stats = el("dl", { class: "stats" },
+    el("div", { class: "stat" }, el("dt", {}, "Distance"), el("dd", {}, `${trip.distance_km} km`)),
+    el("div", { class: "stat" }, el("dt", {}, "Driving"), el("dd", {}, duration(trip.drive_minutes))),
+    el("div", { class: "stat" }, el("dt", {}, "Whole day"), el("dd", {}, duration(trip.trip_minutes))));
+
+  const placeRow = (label, place) => el("div", { class: "places__row" },
+    el("dt", {}, label),
+    el("dd", {}, place.address,
+      place.approximate ? el("span", { class: "places__approx" }, "Approximate match: the exact address wasn't found.") : null));
+
+  result.append(
+    el("div", { class: "summary" },
+      el("p", { class: "summary__date" }, `${trip.date_text} · times in ${trip.timezone}`),
+      el("h2", { class: "summary__title" }, trip.start.label, el("span", { class: "arrow" }, " to "), trip.end.label),
+      stats,
+      el("dl", { class: "places", "aria-label": "Matched addresses" },
+        placeRow("From", trip.start), placeRow("To", trip.end),
+        el("p", { class: "places__hint" }, "Not the right place? Add the suburb or state and plan again."))));
+
+  if (trip.note) result.append(el("p", { class: "notice" }, icon("info"), trip.note));
+  if (trip.weather_error) {
+    result.append(el("p", { class: "notice" }, icon("info"),
+      "The weather service didn't answer, so the plan is shown without weather."));
+  }
+  if (!trip.stops.length) {
+    result.append(el("p", { class: "notice" }, icon("info"),
+      "We didn't find any tourist spots along this route, so the plan has no stops."));
+  }
+
+  const timeline = el("ol", { class: "timeline", "aria-label": "Itinerary" });
+  timeline.append(placeItem("start", trip.start));
+  for (const stop of trip.stops) {
+    timeline.append(legRow(stop.drive_minutes, stop.detour_minutes), stopItem(stop));
+  }
+  timeline.append(legRow(trip.last_drive_minutes, 0), placeItem("end", trip.end));
+  result.append(timeline);
+
+  result.append(el("details", { class: "how" },
+    el("summary", {}, "How the times are worked out"),
+    el("p", {}, "Driving time comes from the route and is shared out by how far along it each stop is. " +
+      "Each stop adds a short detour off the main road, and 45 minutes to look around."),
+    el("p", {}, `${trip.drive_minutes} min driving + ${trip.detour_minutes} min of detours + ` +
+      `${trip.stop_minutes} min at stops = ${duration(trip.trip_minutes)}. ` +
+      `${trip.start.time.split(" ")[0]} + ${duration(trip.trip_minutes)} = ${trip.end.time.split(" ")[0]}.`)));
+
+  showState("result");
+  setOverlay(null);
+  drawTrip(trip);
+}
+
+/* ---------- Progress ---------- */
+
+function resetSteps() {
+  for (const li of $("steps").children) li.className = "";
+  $("progress-detail").textContent = "";
+}
+
+function showProgress(step, message) {
+  const reached = STEP_ORDER.indexOf(step);
+  STEP_ORDER.forEach((name, i) => {
+    const li = $("steps").querySelector(`[data-step="${name}"]`);
+    li.classList.toggle("is-done", i < reached);
+    li.classList.toggle("is-active", i === reached);
+  });
+  $("progress-detail").textContent = message;
+}
+
+function showError(message) {
+  $("error-message").textContent = message;
+  showState("error");
+  setOverlay(routeLayer ? null : "Your route will appear here.");
+}
+
+/* ---------- The form ---------- */
+
+function setFieldError(name, message) {
+  const input = $(name);
+  const error = $(`${name}-error`);
+  input.setAttribute("aria-invalid", message ? "true" : "false");
+  error.textContent = message || "";
+  error.hidden = !message;
+}
+
+function validate() {
+  const problems = {
+    start: $("start").value.trim() ? "" : "Enter where you're starting from.",
+    destination: $("destination").value.trim() ? "" : "Enter where you're going.",
+    date: $("date").value ? "" : "Choose a date.",
+    time: $("time").value ? "" : "Choose a departure time.",
+  };
+  let first = null;
+  for (const [name, message] of Object.entries(problems)) {
+    setFieldError(name, message);
+    if (message && !first) first = name;
+  }
+  if (first) $(first).focus();
+  return !first;
+}
+
+function setBusy(busy) {
+  planButton.setAttribute("aria-busy", String(busy));
+  planButton.querySelector(".button__label").textContent = busy ? "Planning…" : "Plan my trip";
+}
+
+async function planTrip() {
+  if (currentRequest) currentRequest.abort();
+  const request = new AbortController();
+  currentRequest = request;
+
+  setBusy(true);
+  resetSteps();
+  showProgress("places", "Starting…");
+  showState("loading");
+  if (!routeLayer) setOverlay("Planning your route…");
+  if (!WIDE_SCREEN.matches) states.loading.scrollIntoView({ behavior: "smooth", block: "start" });
+
+  const body = {
+    start: $("start").value.trim(),
+    destination: $("destination").value.trim(),
+    date: $("date").value,
+    time: $("time").value,
+  };
+
+  let finished = false;
+  try {
+    const response = await fetch("/api/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+    if (!response.ok) {
+      throw new Error(response.status === 422
+        ? "Please check the places, date and time, then try again."
+        : "The planner isn't answering right now. Please try again in a moment.");
+    }
+
+    // Read the answer line by line as it arrives.
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line);
+        if (message.type === "progress") showProgress(message.step, message.message);
+        if (message.type === "result") { finished = true; renderTrip(message.trip); }
+        if (message.type === "error") { finished = true; showError(message.message); }
+      }
+      if (done) break;
+    }
+    if (!finished) throw new Error("The connection to the planner was lost. Please try again.");
+  } catch (error) {
+    if (request.signal.aborted) return; // a newer search replaced this one
+    showError(error instanceof TypeError
+      ? "We couldn't reach the planner. Check your internet connection and try again."
+      : error.message);
+  } finally {
+    if (currentRequest === request) {
+      currentRequest = null;
+      setBusy(false);
+    }
+  }
+}
+
+/* "Today" and "tomorrow" in Australian eastern time, for the date box. */
+function sydneyDate(daysFromToday) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Australia/Sydney", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+  const day = new Date(`${parts}T12:00:00Z`);
+  day.setUTCDate(day.getUTCDate() + daysFromToday);
+  return day.toISOString().slice(0, 10);
+}
+
+function setUpForm() {
+  $("date").value = sydneyDate(1);
+  $("date").min = sydneyDate(-1);
+  for (const name of ["start", "destination", "date", "time"]) {
+    $(name).addEventListener("input", () => setFieldError(name, ""));
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (validate()) planTrip();
+  });
+  $("error-retry").addEventListener("click", () => {
+    $("start").focus();
+    $("start").scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}
+
+setUpForm();
+setUpMap();
+showState("empty");

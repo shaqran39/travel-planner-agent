@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 
 import requests
 
+from geocode import geocode
 from route import RouteServiceError, ask_for_place, format_duration, get_route
 from stops import ServiceBusyError, find_stops, say
 from weather import FORECAST_DAYS, WeatherServiceError, describe, get_weather, timezone_at
@@ -159,11 +160,6 @@ def plan_times(route, stops, departure):
 
 # ---------- Showing the plan ----------
 
-def short_name(place):
-    """'Some Place, 12, Some Street, ...' -> 'Some Place'."""
-    return place["address"].split(",")[0]
-
-
 def clock_text(moment, weather, home_zone_name):
     """Local time like 09:15, plus the zone if it differs from the start's."""
     local = weather["local_time"] if weather else moment
@@ -179,7 +175,7 @@ def show_timetable(start, end, route, departure, rows, arrival, totals, weather)
     print(f"{route['distance_km']:.0f} km, {format_duration(route['duration_minutes'])} "
           f"of driving without stops. Times are local ({home}).\n")
 
-    print(f"{clock_text(departure, w_start, home):<7}  Leave {short_name(start)}")
+    print(f"{clock_text(departure, w_start, home):<7}  Leave {start['label']}")
     if w_start:
         print(f"{'':7}  Weather: {describe(w_start)}")
     for number, (row, w) in enumerate(zip(rows, w_stops), 1):
@@ -193,7 +189,7 @@ def show_timetable(start, end, route, departure, rows, arrival, totals, weather)
         if w:
             print(f"{'':7}  Weather: {describe(w)}")
 
-    print(f"\n{clock_text(arrival, w_end, home):<7}  Arrive at {short_name(end)}")
+    print(f"\n{clock_text(arrival, w_end, home):<7}  Arrive at {end['label']}")
     if w_end:
         print(f"{'':7}  Weather: {describe(w_end)}")
 
@@ -262,6 +258,43 @@ def plan_trip(start, end, departure):
 
     return {"route": route, "rows": rows, "arrival": arrival, "totals": totals,
             "weather": weather, "weather_error": weather_error}
+
+
+class TripProblem(Exception):
+    """A reason the trip can't be planned, written for the user to read."""
+
+
+def plan_from_text(start_text, end_text, day, clock):
+    """Plan a trip from what someone typed: two place names, a date and a time.
+
+    The time is local time at the start. Returns plan_trip()'s dict plus
+    "start", "end", "departure" and "note" (a message for the user, or None).
+    Raises TripProblem with a friendly message if the trip can't be planned.
+    Online services can still raise RouteServiceError, ServiceBusyError,
+    WeatherServiceError or requests.RequestException.
+    """
+    if not start_text.strip() or not end_text.strip():
+        raise TripProblem("Please enter both a start and a destination.")
+
+    say("Finding your start and destination...")
+    start = geocode(start_text)
+    if start is None:
+        raise TripProblem("We couldn't find the start in Australia. "
+                          "Try adding the suburb or state.")
+    end = geocode(end_text)
+    if end is None:
+        raise TripProblem("We couldn't find the destination in Australia. "
+                          "Try adding the suburb or state.")
+
+    departure = datetime.combine(day, clock, tzinfo=timezone_at(start["latitude"], start["longitude"]))
+    problem, note = check_departure(departure)
+    if problem:
+        raise TripProblem(problem)
+
+    plan = plan_trip(start, end, departure)
+    if plan is None:
+        raise TripProblem("There's no driving route between those places.")
+    return {"start": start, "end": end, "departure": departure, "note": note, **plan}
 
 
 if __name__ == "__main__":
