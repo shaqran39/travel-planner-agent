@@ -13,8 +13,12 @@ import requests
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 
-# Nominatim asks every app to identify itself with its own User-Agent.
-USER_AGENT = "travel-planner-agent/0.1 (Australian road trip planner, learning project)"
+# Every service we use asks apps to identify themselves with a User-Agent.
+# Wikimedia also asks for contact details, so we include the project's page.
+USER_AGENT = (
+    "travel-planner-agent/0.1 "
+    "(+https://github.com/shaqran39/travel-planner-agent; Australian road trip planner)"
+)
 
 # Saved answers live here, so we never ask Nominatim the same thing twice.
 CACHE_FILE = Path(__file__).parent / "geocode_cache.json"

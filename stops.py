@@ -1,8 +1,15 @@
-"""Find tourist spots along a driving route, using Wikipedia's free API.
+"""Find tourist spots along a driving route.
 
-Wikimedia API rules: https://www.mediawiki.org/wiki/API:Etiquette
+1. OpenStreetMap (through the Overpass API) gives the candidate places.
+2. Wikipedia gives page views (popularity) and a short description, for the
+   places that link to a Wikipedia or Wikidata page.
+
+Usage rules we follow:
+- Overpass: https://dev.overpass-api.de/overpass-doc/en/preface/commons.html
+- Wikimedia: https://www.mediawiki.org/wiki/API:Etiquette
 """
 
+import hashlib
 import json
 import math
 import time
@@ -13,37 +20,52 @@ import requests
 from geocode import USER_AGENT
 from route import RouteServiceError, ask_for_place, get_route
 
-WIKI_API = "https://en.wikipedia.org/w/api.php"
-CACHE_FILE = Path(__file__).parent / "wiki_cache.json"
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 
-SEARCH_SPACING_KM = 10   # search every 10 km along the route
-SEARCH_RADIUS_M = 10000  # 10 km around each search point (Wikipedia's maximum)
+OVERPASS_CACHE = Path(__file__).parent / "overpass_cache.json"
+WIKI_CACHE = Path(__file__).parent / "wiki_cache.json"
+
+SEARCH_RADIUS_M = 10000      # look about 10 km either side of the road
+SIMPLIFY_TOLERANCE_KM = 0.5  # simplified route stays within 0.5 km of the real one
 NUMBER_OF_STOPS = 8
-SKIP_NEAR_ENDS_KM = 1    # don't suggest the start or destination itself
+SKIP_NEAR_ENDS_KM = 1        # don't suggest the start or destination itself
+BATCH_SIZE = 50              # Wikipedia and Wikidata accept 50 pages per request
 
-# One request at a time, with a pause, to be gentle on Wikipedia.
-SECONDS_BETWEEN_REQUESTS = 1.0
-MAX_RETRIES = 4  # if Wikipedia says "too many requests", wait and try again
-_last_request_time = 0.0
+SECONDS_BETWEEN_REQUESTS = 1.0  # one request at a time, at most one per second
+MAX_RETRIES = 4                 # when a server is busy, wait and try again
+BUSY_STATUS_CODES = (429, 502, 503, 504)
 
-# Words in a page's short description that mean "people visit this".
-KEEP_WORDS = [
-    "national park", "park", "reserve", "lookout", "beach", "museum", "gallery",
-    "historic", "heritage", "landmark", "monument", "memorial", "garden", "zoo",
-    "wildlife", "sanctuary", "waterfall", "falls", "lake", "cave", "gorge",
-    "mountain", "lighthouse", "cathedral", "observatory", "tourist attraction",
-    "big things", "homestead", "gaol",
+# The OpenStreetMap tags we ask for. Historic sites only count as "notable"
+# when they link to Wikipedia or Wikidata.
+OSM_FILTERS = [
+    '["tourism"~"^(attraction|museum|gallery|viewpoint|zoo|theme_park)$"]',
+    '["boundary"="national_park"]',
+    '["boundary"="protected_area"]["protect_class"="2"]',  # 2 = national park
+    '["natural"="beach"]',
+    '["historic"]["wikidata"]',
+    '["historic"]["wikipedia"]',
 ]
 
-# Words that mean "not a tourist stop". These win over KEEP_WORDS.
-SKIP_WORDS = [
-    "school", "college", "university", "station", "railway", "suburb", "locality",
-    "town in", "village", "road", "street", "highway", "motorway", "freeway",
-    "company", "event", "festival", "hospital", "electoral", "parish", "county",
-    "shopping", "club", "airport", "bus ", "football", "cricket", "sport",
-    "politician", "born", "radio", "newspaper", "local government area",
-]
+# Tag key starts that mean a place no longer works as an attraction.
+CLOSED_PREFIXES = ("disused:", "abandoned:", "removed:", "demolished:", "was:", "razed:")
 
+TOURISM_LABELS = {
+    "attraction": "Tourist attraction",
+    "museum": "Museum",
+    "gallery": "Art gallery",
+    "viewpoint": "Lookout",
+    "zoo": "Zoo",
+    "theme_park": "Theme park",
+}
+
+
+class ServiceBusyError(Exception):
+    """A server stayed busy or unreachable after several tries."""
+
+
+# ---------- Small helpers ----------
 
 def _distance_km(lat1, lon1, lat2, lon2):
     """Straight-line distance between two points on Earth (haversine formula)."""
@@ -54,160 +76,306 @@ def _distance_km(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
-def _wiki_query(params):
-    """Send one query to Wikipedia (using the cache) and return its pages."""
-    global _last_request_time
+def _load(cache_file):
+    if cache_file.exists():
+        return json.loads(cache_file.read_text(encoding="utf-8"))
+    return {}
 
-    params = {"action": "query", "format": "json", "formatversion": 2, **params}
-    key = json.dumps(params, sort_keys=True)
-    cache = json.loads(CACHE_FILE.read_text(encoding="utf-8")) if CACHE_FILE.exists() else {}
+
+def _save(cache_file, cache):
+    cache_file.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+
+
+_last_request_time = {}
+
+
+def _request(method, url, **kwargs):
+    """Send one request politely: one per second per server, and if the
+    server is busy, wait (as long as it asks, or longer each time) and retry."""
+    host = url.split("/")[2]
+    problem = ""
+    for attempt in range(MAX_RETRIES + 1):
+        wait = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time.get(host, 0))
+        if wait > 0:
+            time.sleep(wait)
+
+        retry_after = ""
+        try:
+            response = requests.request(
+                method, url, headers={"User-Agent": USER_AGENT}, **kwargs
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            problem = f"no answer ({type(error).__name__})"
+        else:
+            if response.status_code not in BUSY_STATUS_CODES:
+                response.raise_for_status()
+                return response
+            problem = f"HTTP {response.status_code}"
+            retry_after = response.headers.get("Retry-After", "")
+        finally:
+            _last_request_time[host] = time.monotonic()
+
+        if attempt < MAX_RETRIES:
+            delay = int(retry_after) if retry_after.isdigit() else 10 * 2 ** attempt
+            print(f"  {host} is busy ({problem}). Waiting {delay} s, then trying again...",
+                  flush=True)
+            time.sleep(delay)
+
+    raise ServiceBusyError(f"{host} is busy or down ({problem}).")
+
+
+# ---------- Step 1: simplify the route ----------
+
+def simplify(points, tolerance_km=SIMPLIFY_TOLERANCE_KM):
+    """Keep only the route points needed to stay within tolerance_km of the
+    full route (the Douglas-Peucker method)."""
+    if len(points) < 3:
+        return list(points)
+
+    # Turn lat/lon into flat x/y kilometres, which is accurate enough here.
+    lat0 = math.radians(sum(lat for lat, _ in points) / len(points))
+    xy = [(lon * 111.32 * math.cos(lat0), lat * 110.57) for lat, lon in points]
+
+    def gap(i, a, b):
+        """Distance from point i to the straight line between points a and b."""
+        (px, py), (ax, ay), (bx, by) = xy[i], xy[a], xy[b]
+        dx, dy = bx - ax, by - ay
+        if dx == dy == 0:
+            return math.hypot(px - ax, py - ay)
+        t = max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    todo = [(0, len(points) - 1)]
+    while todo:
+        a, b = todo.pop()
+        if b - a < 2:
+            continue
+        far = max(range(a + 1, b), key=lambda i: gap(i, a, b))
+        if gap(far, a, b) > tolerance_km:
+            keep[far] = True
+            todo += [(a, far), (far, b)]
+    return [p for p, k in zip(points, keep) if k]
+
+
+# ---------- Step 2: candidates from OpenStreetMap ----------
+
+def _overpass_places(points):
+    """One Overpass request for every matching place near the whole route."""
+    simple = simplify(points)
+    print(f"Simplified the route from {len(points)} to {len(simple)} points.", flush=True)
+
+    # "around" with a list of points means "near the line through them".
+    coords = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in simple)
+    around = f"(around:{SEARCH_RADIUS_M},{coords})"
+    body = "".join(f"nwr{f}{around};" for f in OSM_FILTERS)
+    query = f"[out:json][timeout:180];({body});out center tags;"
+
+    key = hashlib.sha256(query.encode()).hexdigest()
+    cache = _load(OVERPASS_CACHE)
     if key in cache:
+        print("OpenStreetMap: using saved results.", flush=True)
         return cache[key]
 
-    pages = {}
-    geosearch = []
+    print("OpenStreetMap: asking Overpass for places near the route "
+          "(this can take a minute)...", flush=True)
+    data = _request("POST", OVERPASS_URL, data={"data": query}, timeout=240).json()
+    # Overpass reports some problems (like a timeout) inside a normal reply.
+    if "runtime error" in data.get("remark", ""):
+        raise ServiceBusyError(f"Overpass could not finish the search: {data['remark']}")
+
+    cache[key] = data["elements"]
+    _save(OVERPASS_CACHE, cache)
+    return data["elements"]
+
+
+def _is_closed_or_private(tags):
+    if any(key.startswith(CLOSED_PREFIXES) for key in tags):
+        return True
+    if tags.get("disused") == "yes" or tags.get("abandoned") == "yes":
+        return True
+    if tags.get("access") in ("private", "no"):
+        return True
+    return tags.get("opening_hours", "").strip().lower() in ("closed", "off")
+
+
+def _kind(tags):
+    """A short label for the place, used when Wikipedia has no description."""
+    if tags.get("tourism") in TOURISM_LABELS:
+        return TOURISM_LABELS[tags["tourism"]]
+    if tags.get("boundary") in ("national_park", "protected_area"):
+        return "National park"
+    if tags.get("natural") == "beach":
+        return "Beach"
+    return "Historic site (" + tags.get("historic", "").replace("_", " ") + ")"
+
+
+# ---------- Step 3: Wikipedia details ----------
+
+def _lookup_many(cache_file, prefix, keys, fetch_batch, label):
+    """Look up many keys, 50 per request, asking only for ones not yet saved."""
+    cache = _load(cache_file)
+    missing = [k for k in keys if prefix + k not in cache]
+    batches = range(0, len(missing), BATCH_SIZE)
+    if keys:
+        print(f"{label}: {len(keys) - len(missing)} saved, "
+              f"{len(missing)} to fetch in {len(batches)} request(s).", flush=True)
+    for number, i in enumerate(batches, 1):
+        batch = missing[i:i + BATCH_SIZE]
+        print(f"  {label} request {number} of {len(batches)}...", flush=True)
+        found = fetch_batch(batch)
+        for k in batch:
+            cache[prefix + k] = found.get(k)  # None means "nothing found"
+        _save(cache_file, cache)
+    return {k: cache[prefix + k] for k in keys if cache.get(prefix + k) is not None}
+
+
+def _fetch_wikidata_titles(qids):
+    """Wikidata IDs (like Q42) -> English Wikipedia titles."""
+    data = _request("GET", WIKIDATA_API, timeout=30, params={
+        "action": "wbgetentities", "format": "json", "ids": "|".join(qids),
+        "props": "sitelinks", "sitefilter": "enwiki",
+    }).json()
+    titles = {}
+    for qid, entity in data.get("entities", {}).items():
+        title = entity.get("sitelinks", {}).get("enwiki", {}).get("title")
+        if title:
+            titles[qid] = title
+    return titles
+
+
+def _fetch_wikipedia_pages(titles):
+    """Wikipedia titles -> short description, link and 30-day page views."""
+    params = {
+        "action": "query", "format": "json", "formatversion": 2,
+        "titles": "|".join(titles), "redirects": 1,
+        "prop": "description|info|pageviews", "inprop": "url", "pvipdays": 30,
+    }
+    pages, renamed = {}, {}
     request_params = dict(params)
     while True:
-        for attempt in range(MAX_RETRIES + 1):
-            wait = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time)
-            if wait > 0:
-                time.sleep(wait)
-            response = requests.get(
-                WIKI_API, params=request_params, headers={"User-Agent": USER_AGENT}, timeout=20
-            )
-            _last_request_time = time.monotonic()
-            if response.status_code != 429 or attempt == MAX_RETRIES:
-                break
-            # Too many requests: wait as long as Wikipedia asks (or longer each time).
-            retry_after = response.headers.get("Retry-After", "")
-            time.sleep(int(retry_after) if retry_after.isdigit() else 5 * (attempt + 1))
-        response.raise_for_status()
-        data = response.json()
-
+        data = _request("GET", WIKIPEDIA_API, params=request_params, timeout=30).json()
         query = data.get("query", {})
-        geosearch += query.get("geosearch", [])
+        for item in query.get("normalized", []) + query.get("redirects", []):
+            renamed[item["from"]] = item["to"]
         # Big answers come in parts; merge the parts for each page.
         for page in query.get("pages", []):
-            pages.setdefault(page["pageid"], {}).update(page)
-
+            pages.setdefault(page["title"], {}).update(page)
         if "continue" not in data:
             break
         request_params = {**params, **data["continue"]}
 
-    result = {"geosearch": geosearch, "pages": list(pages.values())}
-    cache[key] = result
-    CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    result = {}
+    for title in titles:
+        final = title
+        for _ in range(3):  # follow spelling fixes, then redirects
+            final = renamed.get(final, final)
+        page = pages.get(final)
+        if page and not page.get("missing"):
+            result[title] = {
+                "title": page["title"],
+                "description": page.get("description", ""),
+                "url": page.get("fullurl", ""),
+                "views": sum(v or 0 for v in page.get("pageviews", {}).values()),
+            }
     return result
 
 
-def _search_points(points):
-    """Pick route points about every SEARCH_SPACING_KM. Also returns the
-    distance along the route (km) of every route point."""
-    along = [0.0]
-    for (lat1, lon1), (lat2, lon2) in zip(points, points[1:]):
-        along.append(along[-1] + _distance_km(lat1, lon1, lat2, lon2))
-
-    chosen = [points[0]]
-    next_km = SEARCH_SPACING_KM
-    for point, km in zip(points, along):
-        if km >= next_km:
-            chosen.append(point)
-            next_km += SEARCH_SPACING_KM
-    chosen.append(points[-1])
-    return chosen, along
-
-
-def _looks_like_tourist_spot(title, description):
-    text = f"{title} {description}".lower()
-    if any(word in text for word in SKIP_WORDS):
-        return False
-    return any(word in text for word in KEEP_WORDS)
-
+# ---------- Putting it together ----------
 
 def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
     """Find the best tourist spots along a route (a list of (lat, lon) points).
 
     Returns a list of dicts in driving order.
     """
-    search_points, along = _search_points(points)
-
-    # 1. Find every Wikipedia page with coordinates near the route.
-    found = {}
-    for lat, lon in search_points:
-        result = _wiki_query({
-            "list": "geosearch",
-            "gscoord": f"{lat}|{lon}",
-            "gsradius": SEARCH_RADIUS_M,
-            "gslimit": 100,
-            "gsnamespace": 0,  # articles only
-        })
-        for page in result["geosearch"]:
-            found[page["pageid"]] = page
-
-    # 2. Get descriptions, links and page views, 50 pages per request.
-    page_ids = list(found)
-    details = {}
-    for i in range(0, len(page_ids), 50):
-        batch = page_ids[i:i + 50]
-        result = _wiki_query({
-            "pageids": "|".join(map(str, batch)),
-            "prop": "description|info|pageviews",
-            "inprop": "url",
-            "pvipdays": 30,  # views over the last 30 days
-        })
-        for page in result["pages"]:
-            details[page["pageid"]] = page
-
-    # 3. Keep tourist spots and work out where they are along the drive.
+    along = [0.0]
+    for (lat1, lon1), (lat2, lon2) in zip(points, points[1:]):
+        along.append(along[-1] + _distance_km(lat1, lon1, lat2, lon2))
     total_km = along[-1]
-    candidates = []
-    for page_id, page in found.items():
-        info = details.get(page_id, {})
-        description = info.get("description", "")
-        if not _looks_like_tourist_spot(page["title"], description):
-            continue
 
-        # The closest route point tells us the distance from the road
-        # and how far along the trip the stop is.
+    # Candidates from OpenStreetMap, without closed or private places.
+    elements = _overpass_places(points)
+    candidates, skipped = [], 0
+    for element in elements:
+        tags = element.get("tags", {})
+        name = tags.get("name:en") or tags.get("name")
+        if not name:
+            continue
+        if _is_closed_or_private(tags):
+            skipped += 1
+            continue
+        position = element.get("center", element)  # areas give their centre
+        wikipedia = tags.get("wikipedia", "")
+        candidates.append({
+            "name": name,
+            "latitude": position["lat"],
+            "longitude": position["lon"],
+            "kind": _kind(tags),
+            "osm_url": f"https://www.openstreetmap.org/{element['type']}/{element['id']}",
+            "title": wikipedia[3:] if wikipedia.startswith("en:") else None,
+            "wikidata": tags.get("wikidata"),
+        })
+    print(f"OpenStreetMap: {len(candidates)} named places "
+          f"({skipped} left out as closed, disused or private).", flush=True)
+
+    # Wikidata-only links -> English Wikipedia titles.
+    qids = sorted({c["wikidata"] for c in candidates if not c["title"] and c["wikidata"]})
+    qid_titles = _lookup_many(WIKI_CACHE, "wikidata:", qids, _fetch_wikidata_titles, "Wikidata")
+    for c in candidates:
+        if not c["title"] and c["wikidata"] in qid_titles:
+            c["title"] = qid_titles[c["wikidata"]]
+
+    # Page views and descriptions for every linked candidate.
+    titles = sorted({c["title"] for c in candidates if c["title"]})
+    pages = _lookup_many(WIKI_CACHE, "wikipedia:", titles, _fetch_wikipedia_pages, "Wikipedia")
+
+    # Combine, and keep one entry per place (OSM can map a place twice).
+    print("Measuring each place's distance from the road...", flush=True)
+    stops = {}
+    start, end = points[0], points[-1]
+    for c in candidates:
+        page = pages.get(c["title"])
+        key = page["title"] if page else c["name"].lower()
+        if key in stops:
+            continue
+        if (_distance_km(c["latitude"], c["longitude"], *start) < SKIP_NEAR_ENDS_KM
+                or _distance_km(c["latitude"], c["longitude"], *end) < SKIP_NEAR_ENDS_KM):
+            continue
         nearest = min(
             range(len(points)),
-            key=lambda i: _distance_km(page["lat"], page["lon"], *points[i]),
+            key=lambda i: _distance_km(c["latitude"], c["longitude"], *points[i]),
         )
-        km_along = along[nearest]
-        if km_along < SKIP_NEAR_ENDS_KM or km_along > total_km - SKIP_NEAR_ENDS_KM:
-            continue
+        stops[key] = {
+            "name": page["title"] if page else c["name"],
+            "latitude": c["latitude"],
+            "longitude": c["longitude"],
+            "description": (page["description"] if page else "") or c["kind"],
+            "url": page["url"] if page else c["osm_url"],
+            "distance_from_road_km": _distance_km(c["latitude"], c["longitude"], *points[nearest]),
+            "km_along": along[nearest],
+            "page_views": page["views"] if page else 0,
+        }
 
-        views = sum(v or 0 for v in info.get("pageviews", {}).values())
-        candidates.append({
-            "name": page["title"],
-            "latitude": page["lat"],
-            "longitude": page["lon"],
-            "description": description,
-            "url": info.get("fullurl", ""),
-            "distance_from_road_km": _distance_km(page["lat"], page["lon"], *points[nearest]),
-            "km_along": km_along,
-            "page_views": views,
-        })
-
-    # 4. Spread them out: split the drive into equal sections and take the
-    #    most-viewed spot in each. Empty sections are filled with the next
-    #    most-viewed spots overall.
-    candidates.sort(key=lambda c: c["page_views"], reverse=True)
+    # Split the drive into equal sections and take the most-viewed spot in
+    # each, so a big city can't take every place. Empty sections are filled
+    # with the next most-viewed spots overall.
+    ranked = sorted(stops.values(), key=lambda s: s["page_views"], reverse=True)
     section_km = total_km / number_of_stops
     chosen = []
     for section in range(number_of_stops):
-        start, end = section * section_km, (section + 1) * section_km
-        for c in candidates:
-            if start <= c["km_along"] < end:
-                chosen.append(c)
+        low, high = section * section_km, (section + 1) * section_km
+        for s in ranked:
+            if low <= s["km_along"] < high:
+                chosen.append(s)
                 break
-    for c in candidates:
+    for s in ranked:
         if len(chosen) >= number_of_stops:
             break
-        if c not in chosen:
-            chosen.append(c)
+        if s not in chosen:
+            chosen.append(s)
 
-    return sorted(chosen, key=lambda c: c["km_along"])
+    return sorted(chosen, key=lambda s: s["km_along"])
 
 
 if __name__ == "__main__":
@@ -220,9 +388,9 @@ if __name__ == "__main__":
         if route is None:
             print("Sorry, there is no driving route between those places.")
             raise SystemExit(1)
-        print(f"\nRoute: {route['distance_km']:.0f} km. Searching Wikipedia along the way...")
+        print(f"\nRoute: {route['distance_km']:.0f} km.", flush=True)
         stops = find_stops(route["points"])
-    except RouteServiceError as error:
+    except (RouteServiceError, ServiceBusyError) as error:
         print(error, "Please try again later.")
         raise SystemExit(1)
     except requests.RequestException as error:
@@ -235,5 +403,5 @@ if __name__ == "__main__":
         print(f"\n{number}. {stop['name']}  (km {stop['km_along']:.0f} of the trip, "
               f"{stop['distance_from_road_km']:.1f} km from the road, "
               f"{stop['page_views']:,} views in 30 days)")
-        print(f"   {stop['description'] or '(no description)'}")
+        print(f"   {stop['description']}")
         print(f"   {stop['latitude']:.4f}, {stop['longitude']:.4f}  {stop['url']}")

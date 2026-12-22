@@ -42,11 +42,12 @@ the driving distance in km and the driving time.
 python stops.py
 ```
 
-Type a start and a destination. The script searches Wikipedia along the
-route and lists the 8 most popular tourist spots, spread along the drive,
-in driving order. The first run of a new trip is slow (it asks Wikipedia
-one question per second); answers are saved in `wiki_cache.json` (not
-uploaded to GitHub), so repeat runs are fast.
+Type a start and a destination. The script finds tourist spots within about
+10 km of the route in OpenStreetMap, ranks them by Wikipedia page views, and
+lists the best 8, spread along the drive, in driving order. It prints its
+progress while it runs. A new trip takes one to two minutes; answers are saved
+in `overpass_cache.json` and `wiki_cache.json` (not uploaded to GitHub), so
+repeat runs take a few seconds.
 
 ## Data sources and credits
 
@@ -59,11 +60,17 @@ uploaded to GitHub), so repeat runs are fast.
   road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
   We follow the [demo server usage policy](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server):
   at most one request per second, a User-Agent naming this app, and light use only.
-- Tourist spots: [Wikipedia](https://en.wikipedia.org/), through the free
-  MediaWiki API (place search, short descriptions and page views). Text from
-  Wikipedia is available under the
-  [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/).
+- Tourist spots: map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+  (ODbL), searched with the free [Overpass API](https://overpass-api.de/).
+  We follow its [usage policy](https://dev.overpass-api.de/overpass-doc/en/preface/commons.html):
+  one combined request per trip, a User-Agent naming this app, waiting and
+  retrying when the server is busy, and a local cache.
+- Popularity and descriptions: [Wikipedia](https://en.wikipedia.org/) and
+  [Wikidata](https://www.wikidata.org/), through the free MediaWiki API
+  (page views and short descriptions, 50 pages per request). Wikipedia text is
+  available under the [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/);
+  Wikidata is [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
-  a User-Agent naming this app, one request at a time, waiting when asked to
-  slow down, and a local cache.
+  a User-Agent with the app's name and its GitHub page as contact, one request
+  at a time, waiting when asked to slow down, and a local cache.
 - Weather: [Open-Meteo](https://open-meteo.com/).
