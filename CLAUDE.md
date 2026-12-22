@@ -1,0 +1,62 @@
+\# Road trip planner (Australia)
+
+
+
+A webpage where someone enters a start, a destination and a date.
+
+The app plans a day trip with major tourist spots along the way,
+
+showing times, descriptions, a map, and weather for every stop.
+
+Portfolio goal: show AI agents, RAG and agentic RAG.
+
+
+
+\## Stages (finish one before starting the next)
+
+1\. Route: place names to coordinates, then driving route
+
+2\. Stops near the route (Wikipedia) and weather (Open-Meteo)
+
+3\. Streamlit webpage with a map
+
+4\. RAG: descriptions based on Wikivoyage text
+
+5\. AI agents: stop finder, weather checker, schedule builder.
+
+&#x20;  They swap rainy outdoor stops for indoor ones.
+
+6\. Put it online
+
+
+
+Later: interests, changing the plan by chat, multi-day trips
+
+with a daily driving limit and overnight towns.
+
+Test trip: Sydney to Canberra.
+
+
+
+\## How to work with me
+
+\- I'm a beginner. Take one small step at a time, then stop.
+
+\- Explain what we're doing and why before each step.
+
+\- Afterwards, explain what every new or changed file does.
+
+\- I use Windows, PowerShell and the .venv in this folder.
+
+\- Use free data sources and follow their usage rules.
+
+
+
+\## Saving
+
+\- Run the code to check it, then commit and push to GitHub.
+
+\- Never commit API keys. Keep them in .env, listed in .gitignore.
+
+\- Add every new add-on to requirements.txt.
+

@@ -31,6 +31,13 @@ and a note if the match is only approximate.
 Results are saved in `geocode_cache.json` (not uploaded to GitHub), so
 repeat searches don't call the service again.
 
+```powershell
+python route.py
+```
+
+Type a start and a destination. The script shows both matched addresses,
+the driving distance in km and the driving time.
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
@@ -38,4 +45,8 @@ repeat searches don't call the service again.
   available under the Open Database License (ODbL). We follow the
   [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/):
   at most one request per second, a User-Agent naming this app, and a local cache.
+- Driving routes: the [OSRM](https://project-osrm.org/) demo server, with
+  road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+  We follow the [demo server usage policy](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server):
+  at most one request per second, a User-Agent naming this app, and light use only.
 - Weather: [Open-Meteo](https://open-meteo.com/).
