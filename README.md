@@ -38,6 +38,16 @@ python route.py
 Type a start and a destination. The script shows both matched addresses,
 the driving distance in km and the driving time.
 
+```powershell
+python stops.py
+```
+
+Type a start and a destination. The script searches Wikipedia along the
+route and lists the 8 most popular tourist spots, spread along the drive,
+in driving order. The first run of a new trip is slow (it asks Wikipedia
+one question per second); answers are saved in `wiki_cache.json` (not
+uploaded to GitHub), so repeat runs are fast.
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
@@ -49,4 +59,11 @@ the driving distance in km and the driving time.
   road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
   We follow the [demo server usage policy](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server):
   at most one request per second, a User-Agent naming this app, and light use only.
+- Tourist spots: [Wikipedia](https://en.wikipedia.org/), through the free
+  MediaWiki API (place search, short descriptions and page views). Text from
+  Wikipedia is available under the
+  [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/).
+  We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
+  a User-Agent naming this app, one request at a time, waiting when asked to
+  slow down, and a local cache.
 - Weather: [Open-Meteo](https://open-meteo.com/).

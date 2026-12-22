@@ -83,10 +83,10 @@ def format_duration(minutes):
     return f"{hours} h {mins} min" if hours else f"{mins} min"
 
 
-def _find_place(label):
+def ask_for_place(label):
     """Ask the user for a place and geocode it. Returns the result or None."""
-    # Windows can add an invisible "﻿" marker to the start; remove it.
-    text = input(f"{label}: ").replace("﻿", "").strip()
+    # Windows can add an invisible "???" marker to the start; remove it.
+    text = input(f"{label}: ").replace("???", "").strip()
     if not text:
         print(f"No {label.lower()} entered.")
         return None
@@ -102,8 +102,8 @@ def _find_place(label):
 
 if __name__ == "__main__":
     try:
-        start = _find_place("Start")
-        end = _find_place("Destination") if start else None
+        start = ask_for_place("Start")
+        end = ask_for_place("Destination") if start else None
     except requests.RequestException as error:
         print(f"Could not reach the place search service ({error}).")
         raise SystemExit(1)

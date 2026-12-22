@@ -2,3 +2,4 @@
 .env
 geocode_cache.json
 __pycache__/
+wiki_cache.json
