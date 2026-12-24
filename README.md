@@ -123,6 +123,24 @@ How arrival times are estimated:
 A date in the past is refused. For dates more than 16 days ahead the plan is
 still made, but it says clearly that there is no forecast yet.
 
+```powershell
+python compare_models.py
+```
+
+Compares three small AI models that run on your own PC through
+[Ollama](https://ollama.com), which must be running. Missing models are
+downloaded first (about 3 GB each). It checks whether each model picks only the
+indoor places on a rainy day and calls a weather tool correctly, and measures
+how fast it is. Takes about four minutes, mostly loading the models.
+
+On an RTX 3050 Laptop (4 GB graphics memory) with 16 GB RAM, December 2026:
+
+| Model | Reading (tokens/s) | Writing (tokens/s) | Total | On graphics card | Indoor picks | Tool call |
+|---|---|---|---|---|---|---|
+| **qwen3.5:4b** (chosen) | 593 | 12.4 | 34.4 s | 50% | pass 3/3 | pass |
+| qwen3:4b | 942 | 18.0 | 44.2 s | 66% | fail 0/3 | pass |
+| qwen3.5:2b | 1567 | 28.9 | 22.8 s | 65% | fail 0/3 | pass |
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
