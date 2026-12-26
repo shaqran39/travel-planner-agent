@@ -163,6 +163,9 @@ How the stops are chosen:
   These are typical hours, not each place's real opening hours.
 - At most 2 stops in each eighth of the drive. From the rest, the script picks the
   combination that gives the best day before your arrive-by time.
+- Places that are closed for good or not open to visitors are left out, if the map data,
+  Wikidata, Wikipedia or a saved travel guide says so. The rules are in `closures.py`.
+  They only count a sentence that is about the place itself, and a ruin may be "closed".
 - Weak stops are left out, even if that leaves time over. If the drive alone takes
   too long, it says so and gives the earliest arrival.
 
@@ -262,31 +265,35 @@ python weather_agent.py --storm
 
 The first AI agent: it looks after outdoor stops (or stops not known to be indoor)
 where rain or storms are likely. The first line uses the real forecast for the test
-trip, Sydney to Canberra tomorrow. The second adds pretend storms at two stops,
+trip, Sydney to Canberra tomorrow. The second adds pretend storms at three stops,
 labelled as test data, and runs 3 times. Needs Ollama running with both models.
+
+If the map doesn't say whether a stop is indoor or outdoor, `indoor.py` first asks the
+model one short question about its guide text: indoor, outdoor, both or unsure? It must
+quote the words that show it, and the code checks that they are in the text. Answers are
+saved for 30 days in `indoor_answers.json` (not uploaded to GitHub).
 
 The agent is a loop in plain Python, without an agent framework:
 
 1. The model (`qwen3.5:4b`) reads the problem and the list of tools.
-2. It picks one tool: `find_alternatives` (places from the shortlist within 30 km),
+2. It picks one tool: `find_alternatives` (places from the shortlist within 30 km that
+   have an indoor part, fit the trip and are probably open, with the arrival time),
    `search_guides` (text about exactly one place), `get_weather`, or `decide`.
 3. Our code runs the tool and adds the result to the conversation.
 4. This repeats until it decides, for at most 6 steps per stop.
 
 The code checks every decision: a new place must come from the tool's results, not be
-in the trip already and be indoor, and the new drive must still arrive in time, with
-museums visited between 9:00 and 17:00. If the map doesn't say whether a place is
-indoor, the agent must quote the guide text that shows it, or answer "unsure". A
-failed check goes back to the agent once; then the original stop stays. Every step is
+in the trip already, have an indoor part and not be closed, and the real drive through
+it must still arrive in time, with museums visited between 9:00 and 17:00. A failed
+check goes back to the agent once; then the original stop stays. Every step is
 recorded. If no such stop is likely to be wet, the AI isn't called at all.
 
-Known limits: opening hours are typical ones, so it can suggest a place that has
-closed for good (Camden Museum of Aviation is on the shortlist, but seems to have been
-closed to visitors since 2008). The model is weak at judging unknown places: in 3 test
-runs it never noticed that you go inside the Big Merino, though the guide says so, and
-once swapped it anyway. A quote proves the words are in the guide, not that the
-agent understood them.
-
+Known limits: opening hours are typical ones (9:00 to 17:00), so a good museum can be
+left out over a few minutes, and a closed place is only noticed if one of the sources
+says so in words the rules know. The model's choices still vary between runs. It can pick
+a little-known museum, and when nothing fits it keeps an outdoor stop even in a
+thunderstorm, without suggesting to skip it. A quote proves the words are in the guide,
+not that the model understood them.
 ## Data sources and credits
 
 - Suggestions and place search on the website: [Photon](https://photon.komoot.io/) by
@@ -310,8 +317,8 @@ agent understood them.
   retrying when the server is busy, and a local cache.
 - Popularity, short descriptions and introductions: [Wikipedia](https://en.wikipedia.org/) and
   [Wikidata](https://www.wikidata.org/), through the free MediaWiki API
-  (page views and short descriptions, 50 pages per request; introductions one
-  page at a time). Wikipedia text is by
+  (page views and short descriptions, 50 pages per request; full pages are
+  read the same way, to notice closed places; introductions one page at a time). Wikipedia text is by
   [Wikipedia contributors](https://en.wikipedia.org/wiki/Wikipedia:Copyrights),
   available under the [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/);
   Wikidata is [CC0](https://creativecommons.org/publicdomain/zero/1.0/).

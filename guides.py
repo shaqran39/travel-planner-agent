@@ -29,8 +29,9 @@ import mwparserfromhell
 import numpy as np
 import requests
 
+from closures import closed_sentence
 from route import RouteServiceError, ask_for_place, get_route
-from stops import ServiceBusyError, _distance_km, say
+from stops import ServiceBusyError, _distance_km, _words, say
 
 WIKIVOYAGE_API = "https://en.wikivoyage.org/w/api.php"
 WIKIVOYAGE_PAGE = "https://en.wikivoyage.org/wiki/"
@@ -61,6 +62,7 @@ CHUNK_VERSION = 1     # raise this after changing how pages are split
 MAX_CHUNK_WORDS = 150
 MIN_CHUNK_WORDS = 5
 NEAR_KM = 15          # what search_guides counts as "near"
+SAME_PLACE_KM = 2     # a listing this close with the same name is the same place
 
 # Wikivoyage's listing templates, and what we call each kind.
 LISTING_KINDS = {
@@ -459,6 +461,28 @@ def prepare_guides(points):
                     for j in range(0, len(prompts), EMBEDDING_BATCH)]
             _save_page(title, pages[title], chunks, np.concatenate(rows))
     return sorted(pages)
+
+
+def closed_in_guides(places):
+    """Which of these places (dicts from stops.py) the saved guides say are closed
+    for good or not open to visitors: {name: the sentence}. Only looks at guides
+    that are saved already, and doesn't need Ollama."""
+    closed = {}
+    wanted = [(place, _words(place["name"])) for place in places]
+    for file in (DATA_FOLDER / "pages").glob("*.json"):
+        page = _load_page(file)
+        for chunk in page["chunks"] if page else []:
+            if chunk["latitude"] is None:
+                continue
+            words = _words(chunk["name"])
+            for place, place_words in wanted:
+                if (words == place_words
+                        and _distance_km(place["latitude"], place["longitude"],
+                                         chunk["latitude"], chunk["longitude"]) <= SAME_PLACE_KM):
+                    sentence = closed_sentence(chunk["text"], chunk["name"], place["kind"])
+                    if sentence:
+                        closed[place["name"]] = f"Wikivoyage: {sentence}"
+    return closed
 
 
 # ---------- Step 5: search ----------

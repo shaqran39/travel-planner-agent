@@ -12,6 +12,9 @@ The model only suggests. Our code checks every decision before anything in the
 trip changes. If a check fails, the model hears why and gets one more try;
 after that the original stop stays.
 
+Before that loop, a stop whose setting isn't on the map is judged once by
+indoor.py: indoor, outdoor, both or unsure, with a quote from its guide text.
+
 check_weather(plan) does this for a whole trip from trip.py. If no outdoor (or
 unknown) stop is likely to get rain or storms, the model isn't used at all.
 
@@ -30,10 +33,12 @@ from datetime import time as clock_time
 import requests
 
 from describe import WRITING_MODEL, find_guide_text
-from guides import OLLAMA_URL, GuideError
-from route import RouteServiceError, get_route
+from guides import OLLAMA_URL, GuideError, closed_in_guides, prepare_guides
+from indoor import judge_setting
+from route import RouteServiceError, get_drive_minutes, get_route
 from stops import ServiceBusyError, _distance_km, say
-from trip import CLOSES_AT_NIGHT, VISITING_HOURS, TripProblem, parse_time, plan_day, plan_times
+from trip import (CLOSES_AT_NIGHT, MINUTES_PER_STOP, PARKING_MINUTES, VISITING_HOURS,
+                  TripProblem, parse_time, plan_day, plan_times)
 from weather import WeatherServiceError, describe, get_weather, rain_likely
 
 AGENT_MODEL = WRITING_MODEL  # the same model that writes the descriptions
@@ -47,7 +52,7 @@ MAX_DECISIONS = 2        # one decision, and one more try if a check fails
 NEARBY_KM = 30           # how far away (straight line) an alternative may be
 MAX_ALTERNATIVES = 6
 MAX_GUIDE_WORDS = 120    # guide text shown to the model, to save room
-MIN_QUOTE_WORDS = 2
+HAS_INDOOR = ("indoor", "both")  # settings with a real indoor part
 
 
 # ---------- What the model is told ----------
@@ -56,20 +61,22 @@ INSTRUCTIONS = """You check the weather for a road trip. Rain or a storm is like
 Decide whether to swap that stop for a better indoor place nearby, or keep it.
 
 Use one tool at a time. Look things up before you decide:
-- find_alternatives lists the only places you may swap to.
-- search_guides gives travel guide text about one place. Use it when a place's setting \
-is "unknown", or to compare places.
+- find_alternatives lists the only places you may swap to. All of them fit the trip and \
+are probably open. If the list is empty, keep the stop.
+- search_guides gives travel guide text about one place, to compare places.
 - get_weather gives the forecast for a place at a time.
 - decide gives your final decision.
 
 Rules:
-- Swap an outdoor stop if there is a suitable indoor place. Keep it if there isn't.
-- If the stop itself is indoors, keep it: the weather doesn't matter there.
-- If a setting is "unknown", judge it only from the guide text. If the text doesn't say \
-whether visitors are inside or outside, answer "unsure". Never guess from the name.
-- Only swap to a place that is indoor, not to one you are unsure about.
+- If the stop's setting is "outdoor", swap it if there is a suitable place. Keep it if \
+there isn't.
+- If the stop's setting is "indoor" or "both", visitors can stay dry inside. That is a good \
+reason to keep it, even if there are alternatives. Say what visitors can do inside. Only \
+swap it for a place that is clearly better: better known, with guide text that shows why.
+- If the stop's setting is "unsure", we don't know whether it has an indoor part. Swap it \
+if there is a suitable place, and say that we don't know. Don't call it outdoor.
 - Give the reason in one or two plain sentences for the traveller, using only facts from \
-the tools."""
+this conversation."""
 
 
 def _tool(name, description, required, **fields):
@@ -84,8 +91,8 @@ def _text(description, *choices):
 
 
 LOOKUP_TOOLS = [
-    _tool("find_alternatives", "List places near the stop that could replace it, with their "
-          "setting (indoor or unknown), distance and popularity.", []),
+    _tool("find_alternatives", "List places near the stop that could replace it: with an "
+          "indoor part, fitting the trip and probably open when you'd arrive.", []),
     _tool("search_guides", "Get travel guide text about one place.", ["place"],
           place=_text("The exact name of the stop or of a place from find_alternatives")),
     _tool("get_weather", "Get the forecast for one place at one time on the day of the trip.",
@@ -95,16 +102,9 @@ LOOKUP_TOOLS = [
 ]
 DECIDE_TOOL = _tool(
     "decide", "Give the final decision about the stop.",
-    ["decision", "stop_setting", "reason"],
+    ["decision", "reason"],
     decision=_text("swap the stop for new_place, or keep it", "swap", "keep"),
     new_place=_text("Only for swap: the exact name of a place from find_alternatives"),
-    stop_setting=_text("Is the original stop indoor or outdoor?", "indoor", "outdoor", "unsure"),
-    stop_quote=_text("Only if the stop's setting was unknown and you are not unsure: the exact "
-                     "words from its guide text that show it"),
-    new_place_setting=_text("Only for swap: is new_place indoor or outdoor?",
-                            "indoor", "outdoor", "unsure"),
-    new_place_quote=_text("Only if new_place's setting was unknown: the exact words from its "
-                          "guide text that show it"),
     reason=_text("Why, in one or two sentences for the traveller"),
 )
 
@@ -137,7 +137,8 @@ class StopHelper:
         self.stop = self.row["stop"]
         self.forecast = forecast
         self.alternatives = {}  # name -> place, filled by find_alternatives
-        self.guide_texts = {}   # name -> text ("" if there is none)
+        self.judgements = {}    # name -> answer of indoor.py, for unknown settings
+        self.setting = self.setting_of(self.stop)
         self.has_looked = False  # has it used find_alternatives yet?
         self.used = set()       # tool calls already made
 
@@ -157,6 +158,15 @@ class StopHelper:
         except TypeError:
             return {"error": f"Wrong inputs for {name}."}
 
+    def setting_of(self, place):
+        """indoor, outdoor, both or unsure: from the map data if it says, or
+        else judged from the guide text."""
+        if place["setting"] != "unknown":
+            return place["setting"]
+        if place["name"] not in self.judgements:
+            self.judgements[place["name"]] = judge_setting(place)
+        return self.judgements[place["name"]]["setting"]
+
     def find_place(self, name):
         """The stop or an alternative with this name, or None."""
         known = {self.stop["name"]: self.stop, **self.alternatives}
@@ -168,8 +178,8 @@ class StopHelper:
                          "a place from find_alternatives."}
 
     def find_alternatives(self):
-        """Places from the shortlist near this stop. Leaves out places that are
-        in the trip already or known to be outdoors."""
+        """Places from the shortlist near this stop that have an indoor part, fit
+        the trip and are probably open when you'd arrive, nearest first."""
         self.has_looked = True
         in_trip = {row["stop"]["name"] for row in self.plan["rows"]}
         found = []
@@ -181,14 +191,62 @@ class StopHelper:
                         and km <= NEARBY_KM):
                     found.append((km, place))
         found.sort(key=lambda item: item[0])
-        found = found[:MAX_ALTERNATIVES]
-        self.alternatives = {place["name"]: place for _, place in found}
-        if not found:
-            return {"places": [], "note": f"Nothing suitable within {NEARBY_KM} km."}
-        return {"places": [{
-            "name": place["name"], "setting": place["setting"], "about": place["description"],
-            "km_from_stop": round(km), "wikipedia_views_per_month": place["page_views"],
-        } for km, place in found]}
+
+        self.alternatives, listed, left_out = {}, [], {}
+        times = self._times_at([place for _, place in found])
+        for (km, place), (arrive_at, problem) in zip(found, times):
+            if len(listed) == MAX_ALTERNATIVES:
+                break
+            if not problem:  # these take longer, so only for places that fit
+                prepare_guides([(place["latitude"], place["longitude"])])
+                if closed_in_guides([place]):
+                    problem = "closed, according to the travel guide"
+                elif self.setting_of(place) not in HAS_INDOOR:
+                    problem = f"no known indoor part ({self.setting_of(place)})"
+            if problem:
+                left_out[place["name"]] = problem
+                continue
+            self.alternatives[place["name"]] = place
+            listed.append({
+                "name": place["name"], "setting": self.setting_of(place),
+                "about": place["description"], "arrive": f"{arrive_at:%H:%M}",
+                "km_from_stop": round(km), "wikipedia_views_per_month": place["page_views"]})
+        result = {"places": listed}
+        if not listed:
+            result["note"] = (f"There is no place with an indoor part within {NEARBY_KM} km that "
+                              "fits the trip and is probably open then. Keep the stop.")
+        return {**result, "left_out": left_out}  # left_out is only for our log
+
+    def _times_at(self, places):
+        """For each place: (when you'd arrive if it replaced this stop, and why
+        that doesn't work, or None). One request to the route server for all."""
+        if not places:
+            return []
+        rows, plan = self.plan["rows"], self.plan
+        before = rows[self.position - 1] if self.position else None
+        after = rows[self.position + 1:]
+        came_from = before["stop"] if before else plan["start"]
+        going_to = after[0]["stop"] if after else plan["end"]
+        drive = get_drive_minutes([(p["latitude"], p["longitude"])
+                                   for p in (came_from, going_to, *places)])
+        left_at = before["leave_at"] if before else plan["departure"]
+        answers = []
+        for number in range(2, len(places) + 2):
+            there, onwards = drive[0][number], drive[number][1]
+            if there is None or onwards is None:
+                answers.append((None, "no driving route"))
+                continue
+            arrive_at = left_at + timedelta(minutes=round(there) + PARKING_MINUTES)
+            next_at = arrive_at + timedelta(minutes=MINUTES_PER_STOP + round(onwards))
+            if after:
+                later = next_at + timedelta(minutes=PARKING_MINUTES) - after[0]["arrive_at"]
+            else:
+                later = next_at - plan["arrival"]
+            visits = [(places[number - 2], arrive_at)] + [
+                (row["stop"], row["arrive_at"] + later) for row in after]
+            problems = _time_problems(visits, plan["arrival"] + later, plan["latest"])
+            answers.append((arrive_at, "; ".join(problems) or None))
+        return answers
 
     def search_guides(self, place):
         """Guide text about exactly this place, not about one with a similar name."""
@@ -197,11 +255,9 @@ class StopHelper:
             return self._unknown(place)
         source = find_guide_text(found)
         if source is None:
-            self.guide_texts[found["name"]] = ""
-            return {"place": found["name"], "text": "", "note": "The guides say nothing about "
-                    "this place, so an unknown setting stays unsure."}
+            return {"place": found["name"], "text": "",
+                    "note": "The guides say nothing about this place."}
         text = " ".join(source["text"].split()[:MAX_GUIDE_WORDS])
-        self.guide_texts[found["name"]] = text
         return {"place": found["name"], "text": text, "source": source["source"],
                 "url": source["url"]}
 
@@ -230,24 +286,19 @@ def _plain(text):
 
 # ---------- Checking a decision ----------
 
-def _check_setting(helper, place, answer, quote, label):
-    """Check what the model says about indoor/outdoor. Returns problems."""
-    known = place["setting"]
-    if known != "unknown":
-        if answer and answer != known:  # leaving it out is fine: we know it already
-            return [f"{label} is {known} according to the map data, not {answer}"]
-        return []
-    if answer not in ("indoor", "outdoor"):
-        return []  # unsure
-    text = helper.guide_texts.get(place["name"])
-    if text is None:
-        return [f"the setting of {place['name']} is unknown and you didn't read its guide text; "
-                "use search_guides or answer unsure"]
-    quote = _plain(quote or "")
-    if len(quote.split()) < MIN_QUOTE_WORDS or f" {quote} " not in f" {_plain(text)} ":
-        return [f"the quote for {place['name']} is not in its guide text; copy the exact words "
-                "or answer unsure"]
-    return []
+def _time_problems(visits, arrival, latest):
+    """What is wrong with these times? visits: (stop, arrival time) pairs."""
+    problems = []
+    if arrival > latest:
+        problems.append(f"the trip would end at {arrival:%H:%M}, after the arrive-by time of "
+                        f"{latest:%H:%M}")
+    opens, closes = VISITING_HOURS
+    for stop, arrive_at in visits:
+        arrive = arrive_at.hour * 60 + arrive_at.minute
+        if stop["kind"] in CLOSES_AT_NIGHT and not (
+                opens <= arrive and arrive + MINUTES_PER_STOP <= closes):
+            problems.append(f"{stop['name']} is probably closed at {arrive_at:%H:%M}")
+    return problems
 
 
 def _rebuild(plan, position, new_stop):
@@ -261,16 +312,8 @@ def _rebuild(plan, position, new_stop):
     if route is None:
         return None, [f"there is no driving route through {new_stop['name']}"]
     rows, arrival, totals = plan_times(route, stops, plan["departure"])
-    problems = []
-    if arrival > plan["latest"]:
-        problems.append(f"with {new_stop['name']} the trip ends at {arrival:%H:%M}, after the "
-                        f"arrive-by time of {plan['latest']:%H:%M}")
-    opens, closes = VISITING_HOURS
-    for row in rows:  # a longer drive also moves every later stop
-        arrive, leave = (m.hour * 60 + m.minute for m in (row["arrive_at"], row["leave_at"]))
-        if row["stop"]["kind"] in CLOSES_AT_NIGHT and not (opens <= arrive and leave <= closes):
-            problems.append(f"{row['stop']['name']} is probably closed at "
-                            f"{row['arrive_at']:%H:%M}")
+    problems = _time_problems([(row["stop"], row["arrive_at"]) for row in rows], arrival,
+                              plan["latest"])
     return {**plan, "route": route, "rows": rows, "arrival": arrival, "totals": totals}, problems
 
 
@@ -283,26 +326,27 @@ def check_decision(helper, answer):
         return ["decision must be swap or keep"], None
     if not str(answer.get("reason") or "").strip():
         problems.append("the reason is missing")
-    problems += _check_setting(helper, helper.stop, answer.get("stop_setting"),
-                               answer.get("stop_quote"), "the original stop")
     if decision == "keep":
-        if answer.get("stop_setting") != "indoor" and not helper.has_looked:
+        # Without an indoor part, "there is nothing better" needs a look first.
+        if helper.setting not in HAS_INDOOR and not helper.has_looked:
             problems.append("you didn't look for alternatives before keeping the stop")
         return problems, None
 
-    if answer.get("stop_setting") == "indoor":
-        problems.append("you say the stop is indoor, so there is no need to swap it")
+    if helper.setting == "indoor":
+        problems.append("the stop is indoor, so there is no need to swap it")
     name = answer.get("new_place") or ""
     new_stop = next((p for p in helper.alternatives.values() if _same_text(p["name"], name)), None)
     if new_stop is None:
         return problems + [f'"{name}" is not one of the places from find_alternatives'], None
     if any(row["stop"]["name"] == new_stop["name"] for row in helper.plan["rows"]):
         return problems + [f"{new_stop['name']} is already in the trip"], None
-    problems += _check_setting(helper, new_stop, answer.get("new_place_setting"),
-                               answer.get("new_place_quote"), new_stop["name"])
-    if new_stop["setting"] == "unknown" and answer.get("new_place_setting") != "indoor":
-        problems.append(f"{new_stop['name']} is not known to be indoor, so it is no better "
-                        "in this weather")
+    if helper.setting_of(new_stop) not in HAS_INDOOR:
+        problems.append(f"{new_stop['name']} is not known to have an indoor part")
+    if helper.setting in HAS_INDOOR and find_guide_text(new_stop) is None:
+        problems.append(f"the stop has a real indoor part and nothing is known about "
+                        f"{new_stop['name']}, so that isn't clearly better")
+    if closed_in_guides([new_stop]):
+        problems.append(f"{new_stop['name']} is closed, according to the travel guide")
     if problems:
         return problems, None  # no need to bother the route server
     new_plan, problems = _rebuild(helper.plan, helper.position, new_stop)
@@ -316,14 +360,21 @@ def look_after_stop(plan, position, weather, forecast=get_weather):
     plan is None if the stop stays. The record has everything that happened."""
     helper = StopHelper(plan, position, forecast)
     stop, arrive_at = helper.stop, helper.row["arrive_at"]
+    judgement = helper.judgements.get(stop["name"])  # None if the map data says it
+    setting = helper.setting
+    if setting == "both":
+        setting = "both (it has a real indoor part)"
+    if judgement and judgement["inside_quote"]:
+        setting += f'. Its travel guide says: "{judgement["inside_quote"]}"'
     messages = [
         {"role": "system", "content": INSTRUCTIONS},
         {"role": "user", "content":
             f"Stop: {stop['name']}\nAbout: {stop['description']} ({stop['kind']})\n"
-            f"Setting: {stop['setting']}\nArrival: {arrive_at:%H:%M}\n"
+            f"Setting: {setting}\nWikipedia views per month: {stop['page_views']}\nArrival: {arrive_at:%H:%M}\n"
             f"Forecast then: {describe(weather)}"},
     ]
-    record = {"stop": stop["name"], "setting": stop["setting"], "arrive": f"{arrive_at:%H:%M}",
+    record = {"stop": stop["name"], "setting": helper.setting,
+              "judgement": judgement, "arrive": f"{arrive_at:%H:%M}",
               "problem": rain_likely(weather), "forecast": describe(weather),
               "test_data": bool(weather.get("test_data")), "steps": []}
     decisions, problems = 0, []
@@ -360,7 +411,6 @@ def look_after_stop(plan, position, weather, forecast=get_weather):
             if not problems:
                 return {**record, "decision": arguments["decision"],
                         "new_stop": new_plan["rows"][position]["stop"]["name"] if new_plan else None,
-                        "judged_setting": arguments.get("stop_setting", "unsure"),
                         "reason": arguments["reason"].strip(), "decided_by": "agent"}, new_plan
             if decisions == MAX_DECISIONS:
                 break
@@ -370,12 +420,12 @@ def look_after_stop(plan, position, weather, forecast=get_weather):
         else:
             step["result"] = helper.run(name, arguments)
             # The label is for our log. The model should treat it as a real storm.
-            answer = {k: v for k, v in step["result"].items() if k not in ("test_data", "url")}
+            answer = {k: v for k, v in step["result"].items() if k not in ("test_data", "url", "left_out")}
         messages.append({"role": "tool", "tool_name": name,
                          "content": json.dumps(answer, ensure_ascii=False)})
 
     # Two bad decisions, or out of steps: our code decides, not the model.
-    return {**record, "decision": "keep", "new_stop": None, "judged_setting": None,
+    return {**record, "decision": "keep", "new_stop": None,
             "reason": "The original stop stays, because the agent found no change that passed "
                       f"the checks ({'; '.join(problems) or 'it ran out of steps'}).",
             "decided_by": "fallback"}, None
@@ -414,7 +464,7 @@ def check_weather(plan, forecast=get_weather):
 # ---------- Trying it out ----------
 
 STORM_KM = 20  # a pretend storm covers this far around a stop
-TEST_STORMS = ["Australian Botanic Garden Mount Annan", "Fitzroy Iron Works"]
+TEST_STORMS = ["Australian Botanic Garden Mount Annan", "Fitzroy Iron Works", "Big Merino"]
 
 
 def pretend_storm(places):
@@ -436,6 +486,8 @@ def show_record(record):
     label = "  [TEST DATA: pretend storm]" if record["test_data"] else ""
     print(f"\n--- {record['stop']} ({record['setting']}), {record['arrive']}{label}")
     print(f"    {record['forecast']}")
+    if record["judgement"]:
+        print(f"  Before the agent: indoor or outdoor? {json.dumps(record['judgement'], ensure_ascii=False)}")
     for step in record["steps"]:
         print(f"  Step {step['step']} ({step['seconds']} s): {step['tool'] or 'no tool'} "
               f"{json.dumps(step['input'], ensure_ascii=False)}")

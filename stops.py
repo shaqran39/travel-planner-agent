@@ -4,6 +4,8 @@
 2. Wikipedia gives page views (popularity) and a short description. Places
    without a Wikipedia link are looked up by name, and a page is only
    accepted if its coordinates are close to the place.
+3. Places that are closed for good or not open to visitors are left out. The
+   rules for that are in closures.py.
 
 Usage rules we follow:
 - Overpass: https://dev.overpass-api.de/overpass-doc/en/preface/commons.html
@@ -20,6 +22,7 @@ from pathlib import Path
 
 import requests
 
+from closures import closed_in_wikidata, closed_in_wikipedia
 from geocode import USER_AGENT
 from route import RouteServiceError, ask_for_place, get_route
 
@@ -49,6 +52,7 @@ DETOUR_HALF_KM = 5           # a place this far off the road counts half as much
 NAME_LOOKUPS_PER_SECTION = 3  # unlinked places per section to look up by name
 NAME_MATCH_MAX_KM = 2        # a found page must be this close to the place...
 PARK_MATCH_MAX_KM = 25       # ...or this close for national parks (they're big)
+CLOSED_VERSION = 1           # raise this after changing the rules in closures.py
 BATCH_SIZE = 50              # Wikipedia and Wikidata accept 50 pages per request
 
 SECONDS_BETWEEN_REQUESTS = 1.0  # one request at a time, at most one per second
@@ -443,6 +447,54 @@ def _search_by_name(places):
     say(f"  Found a matching page for {found} of {len(places)}.")
 
 
+# ---------- Step 4: leave out places that are closed ----------
+
+def _fetch_closed(keys):
+    """Read the full Wikipedia pages and Wikidata facts of places, and note why
+    each is closed for good or not open to visitors ("" if it isn't).
+    A key is "kind|title", because a ruin may be closed and a museum may not."""
+    titles = sorted({key.split("|", 1)[1] for key in keys})
+    params = {"action": "query", "format": "json", "formatversion": 2,
+              "titles": "|".join(titles), "prop": "revisions|pageprops",
+              "rvprop": "content", "rvslots": "main", "ppprop": "wikibase_item"}
+    texts, ids, request_params = {}, {}, dict(params)
+    while True:
+        data = _request("GET", WIKIPEDIA_API, params=request_params, timeout=60).json()
+        for page in data.get("query", {}).get("pages", []):
+            if page.get("revisions"):
+                texts[page["title"]] = page["revisions"][0]["slots"]["main"]["content"]
+            if page.get("pageprops"):
+                ids[page["title"]] = page["pageprops"].get("wikibase_item")
+        if "continue" not in data:
+            break
+        request_params = {**params, **data["continue"]}
+
+    facts = {}
+    if ids:
+        data = _request("GET", WIKIDATA_API, timeout=60, params={
+            "action": "wbgetentities", "format": "json", "ids": "|".join(ids.values()),
+            "props": "claims"}).json()
+        facts = {qid: entity.get("claims") or {} for qid, entity in data["entities"].items()}
+
+    result = {}
+    for key in keys:
+        kind, title = key.split("|", 1)
+        result[key] = (closed_in_wikipedia(texts.get(title, ""), title, kind)
+                       or closed_in_wikidata(facts.get(ids.get(title), {}), kind) or "")
+    return result
+
+
+def _find_closed(stops):
+    """{name: reason} for the stops that are closed, according to Wikipedia,
+    Wikidata and the travel guides saved on this PC."""
+    from guides import closed_in_guides  # here, because guides.py imports this file
+    keys = {s["name"]: f"{s['kind']}|{s['name']}" for s in stops if "wikipedia.org" in s["url"]}
+    reasons = _lookup_many(WIKI_CACHE, f"closed{CLOSED_VERSION}:", sorted(keys.values()),
+                           _fetch_closed, "Checking for closed places")
+    closed = {name: reasons[key] for name, key in keys.items() if reasons.get(key)}
+    return {**closed_in_guides(stops), **closed}
+
+
 # ---------- Putting it together ----------
 
 def _is_good(kind, promise, description, views):
@@ -578,7 +630,12 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
                       c["promise"], -c["distance_from_road_km"]),
         }
 
-    ranked = sorted(stops.values(), key=lambda s: s["_rank"], reverse=True)
+    closed = _find_closed(list(stops.values()))
+    for name, reason in closed.items():
+        say(f"  Left out {name}. {reason}")
+
+    ranked = sorted((s for s in stops.values() if s["name"] not in closed),
+                    key=lambda s: s["_rank"], reverse=True)
     for s in ranked:
         del s["_rank"]
 
