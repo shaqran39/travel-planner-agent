@@ -6,14 +6,16 @@ describe_stop(stop) works in this order:
 2. If Wikivoyage has nothing, use the introduction of its Wikipedia page.
 3. If that has nothing either, say so. The AI model isn't asked at all.
 4. Ask the model for 2 or 3 sentences based only on that text.
-5. Check the answer against the text. If something isn't in the text, ask once
-   more. If it's still wrong, use a short quote from the text instead.
+5. Check the answer against the text. If something isn't in the text, or the
+   sentences are too long to read easily, ask once more. If it's still wrong,
+   use a short quote from the text instead.
 
 The checks catch invented numbers, names, dates and common claims such as
 "free" or "oldest". They can't catch every wrong statement: a sentence can use
 only words from the text and still get the meaning wrong.
 
-Run prepare_guides() for the route first, so there is guide text to find.
+describe_stops(stops) does this for a whole trip, and gets the guides near each
+stop ready first. The website uses that one.
 Text from Wikivoyage and Wikipedia is available under CC BY-SA 4.0, so always
 show the source's name and link with the description.
 """
@@ -46,7 +48,7 @@ LICENCE = "CC BY-SA 4.0"
 
 SAVED_FILE = Path(__file__).parent / "descriptions.json"
 KEEP_DAYS = 30
-WRITING_VERSION = 1      # raise this after changing the instructions or checks
+WRITING_VERSION = 2      # raise this after changing the instructions or checks
 
 MATCH_KM = 2             # text must be about a place this close to the stop...
 PARK_MATCH_KM = 25       # ...or this close for national parks (they're big)
@@ -58,6 +60,11 @@ TINY_SOURCE_WORDS = 20   # less than this: 1 sentence
 MAX_SOURCE_WORDS = 250
 MAX_ANSWER_WORDS = 80
 MAX_QUOTE_WORDS = 40
+MAX_SENTENCE_WORDS = 30  # longer sentences get clumsy
+
+# Mistakes we know about in the guides: what the page says -> what we use.
+# La Perouse is a suburb of Sydney, named after a French explorer.
+KNOWN_MISTAKES = {"the French town of La Perouse": "La Perouse"}
 
 # On a guide page about the stop itself, the parts that describe it. "See" and
 # "Do" are left out, because they describe smaller places inside it.
@@ -182,29 +189,35 @@ def _from_wikipedia(stop):
 
 # ---------- Step 3: ask the model ----------
 
-def _ask_model(stop, text, how_many, complaint=""):
-    instructions = (
-        "You write short descriptions for a road trip website. Use only facts "
-        "stated in the source text you are given. Do not add anything you know "
-        "or guess, such as numbers, dates, names, facilities, scenery or who a "
-        "place suits. If the text doesn't mention something, leave it out and "
-        "don't say that it's missing. Repeat numbers exactly as written. If the "
-        "text is unsure (possibly, claims to be, is said to be), be just as unsure."
-    )
+INSTRUCTIONS = (
+    "You write short descriptions for a road trip website. Use only facts "
+    "stated in the source text you are given. Do not add anything you know "
+    "or guess, such as numbers, dates, names, facilities, scenery or who a "
+    "place suits. If the text doesn't mention something, leave it out and "
+    "don't say that it's missing. Repeat numbers exactly as written. If the "
+    "text is unsure (possibly, claims to be, is said to be), be just as unsure. "
+    "Stay close to the wording of the text, so that no detail changes, such as "
+    "where something is or whether it has moved. Each sentence should have one "
+    "main idea and read smoothly aloud."
+)
+
+
+def _ask_model(stop, text, how_many, rejected=None):
     question = (
         f"Place: {stop['name']}\n\nSource text:\n\"\"\"\n{text}\n\"\"\"\n\n"
         f"Describe this place for a traveller in {how_many} short, friendly "
         f"{'sentence' if how_many == '1' else 'sentences'} in plain words. "
         "Answer with the description only."
     )
-    if complaint:
-        question += (f"\n\nAn earlier answer was rejected: {complaint}. "
-                     "Stay closer to the source text.")
+    if rejected:
+        question += (f"\n\nYour earlier answer was: {rejected['answer']}\n"
+                     f"Problems: {'; '.join(rejected['problems'])}.\n"
+                     "Write it again without these problems, using the words of the text.")
     try:
         response = requests.post(f"{OLLAMA_URL}/api/chat", timeout=300, json={
             "model": WRITING_MODEL, "think": False, "stream": False,
             "keep_alive": "5m", "options": MODEL_OPTIONS,
-            "messages": [{"role": "system", "content": instructions},
+            "messages": [{"role": "system", "content": INSTRUCTIONS},
                          {"role": "user", "content": question}],
         })
     except requests.RequestException as error:
@@ -329,7 +342,7 @@ def find_problems(answer, text, stop_name, how_many="2 or 3"):
     opening = " ".join(_sentences(text)[:2]).lower()
     for word in KEEP_WORDS:
         if re.search(rf"\b{word}\b", opening) and word not in answer.lower():
-            problems.append(f'it leaves out that this is "{word}"')
+            problems.append(f'it must use the word "{word}"')
 
     if not UNSURE.search(answer):
         for sentence in _sentences(text):
@@ -349,6 +362,15 @@ def find_problems(answer, text, stop_name, how_many="2 or 3"):
     return list(dict.fromkeys(problems))
 
 
+def find_clumsy_sentences(answer):
+    """Problems with the writing, not the facts. Worth asking again for, but
+    not worth throwing a correct answer away."""
+    longest = max((len(s.split()) for s in _sentences(answer)), default=0)
+    if longest > MAX_SENTENCE_WORDS:
+        return [f"a sentence has {longest} words, use shorter sentences"]
+    return []
+
+
 def _quote(text):
     """The start of the source text, in quotation marks."""
     quote = _shorten(text, MAX_QUOTE_WORDS)
@@ -360,6 +382,26 @@ def _quote(text):
 
 # ---------- Putting it together ----------
 
+def _key(stop):
+    return f"{stop['name']}|{stop['latitude']:.4f},{stop['longitude']:.4f}"
+
+
+def saved_description(stop):
+    """The finished description of a stop if it's saved, otherwise None."""
+    saved = _load(SAVED_FILE).get(_key(stop))
+    if (saved and saved["model"] == WRITING_MODEL and saved["version"] == WRITING_VERSION
+            and time.time() - saved["saved_at"] < KEEP_DAYS * 24 * 3600):
+        return saved["result"]
+    return None
+
+
+def _save_description(stop, result):
+    descriptions = _load(SAVED_FILE)
+    descriptions[_key(stop)] = {"saved_at": time.time(), "model": WRITING_MODEL,
+                                "version": WRITING_VERSION, "result": result}
+    _save(SAVED_FILE, descriptions)
+
+
 def describe_stop(stop):
     """Describe one stop (a dict from stops.py, with at least name, latitude
     and longitude). Returns a dict:
@@ -370,42 +412,59 @@ def describe_stop(stop):
       source_text: the text it is based on (None if nothing was found)
       problems: what was wrong with each rejected answer
     """
-    key = f"{stop['name']}|{stop['latitude']:.4f},{stop['longitude']:.4f}"
-    saved = _load(SAVED_FILE).get(key)
-    if (saved and saved["model"] == WRITING_MODEL and saved["version"] == WRITING_VERSION
-            and time.time() - saved["saved_at"] < KEEP_DAYS * 24 * 3600):
-        return saved["result"]
+    saved = saved_description(stop)
+    if saved:
+        return saved
 
     source, guides_ready = _from_wikivoyage(stop)
     source = source or _from_wikipedia(stop)
     if source is None:
-        # Not saved, so a guide that is added later will be found.
-        return {"description": NOT_FOUND, "source": None, "url": None, "licence": None,
-                "made_by": None, "source_text": None, "problems": []}
+        result = {"description": NOT_FOUND, "source": None, "url": None, "licence": None,
+                  "made_by": None, "source_text": None, "problems": []}
+        if guides_ready:
+            _save_description(stop, result)
+        return result
 
     text = source["text"]
+    for mistake, correction in KNOWN_MISTAKES.items():
+        text = text.replace(mistake, correction)
     words = len(text.split())
     how_many = ("1" if words < TINY_SOURCE_WORDS
                 else "1 or 2" if words < THIN_SOURCE_WORDS else "2 or 3")
     description, made_by, rejected = _quote(text), "quote", []
     for _ in range(2):  # one try, and one more if the checks find a problem
-        complaint = "; ".join(rejected[-1]["problems"]) if rejected else ""
-        answer = _ask_model(stop, text, how_many, complaint)
+        answer = _ask_model(stop, text, how_many, rejected[-1] if rejected else None)
         problems = find_problems(answer, text, stop["name"], how_many)
-        if not problems:
+        clumsy = find_clumsy_sentences(answer)
+        if not problems:  # the facts are fine, so this one can be used
             description, made_by = answer, "model"
-            break
-        rejected.append({"answer": answer, "problems": problems})
+            if not clumsy:
+                break
+        rejected.append({"answer": answer, "problems": problems + clumsy})
 
     result = {"description": description, "source": source["source"], "url": source["url"],
               "licence": LICENCE, "made_by": made_by, "source_text": text,
               "problems": rejected}
     if guides_ready:  # otherwise a Wikivoyage text may still turn up
-        descriptions = _load(SAVED_FILE)
-        descriptions[key] = {"saved_at": time.time(), "model": WRITING_MODEL,
-                             "version": WRITING_VERSION, "result": result}
-        _save(SAVED_FILE, descriptions)
+        _save_description(stop, result)
     return result
+
+
+def describe_stops(stops):
+    """Describe every stop of a trip. Gives back (position in the list, result)
+    pairs, each as soon as it's ready: saved ones first, then the new ones."""
+    waiting = []
+    for position, stop in enumerate(stops):
+        saved = saved_description(stop)
+        if saved:
+            yield position, saved
+        else:
+            waiting.append((position, stop))
+    for position, stop in waiting:
+        # Only the guides around this stop, so a new route doesn't have to
+        # wait until the guides for the whole drive are ready.
+        prepare_guides([(stop["latitude"], stop["longitude"])])
+        yield position, describe_stop(stop)
 
 
 if __name__ == "__main__":
@@ -418,15 +477,16 @@ if __name__ == "__main__":
         if route is None:
             print("Sorry, there is no driving route between those places.")
             raise SystemExit(1)
-        prepare_guides(route["points"])
-        for stop in find_stops(route["points"])["best"]:
-            started = time.perf_counter()
-            result = describe_stop(stop)
+        stops = find_stops(route["points"])["best"]
+        started = time.perf_counter()
+        for position, result in describe_stops(stops):
+            stop = stops[position]
             print(f"\n=== {stop['name']} ({time.perf_counter() - started:.1f} s)")
             print(result["description"])
             if result["source"]:
                 print(f"Source: {result['source']} ({result['licence']}) {result['url']}")
                 print(f"Based on: {result['source_text']}")
+            started = time.perf_counter()
     except (RouteServiceError, ServiceBusyError, GuideError) as error:
         print(error)
         raise SystemExit(1)

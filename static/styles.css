@@ -413,7 +413,7 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .progress-bar span, .steps li.is-active::before { animation-duration: 3s; }
+  .progress-bar span, .steps li.is-active::before, .spinner { animation-duration: 3s; }
   .marker__dot { transition: none; }
 }
 
@@ -570,6 +570,28 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 
 .tl-plain { padding-top: 8px; }
 .tl-plain .tl-name { font-size: var(--fs-base); }
+
+/* A stop's description: loading, ready, or a short note */
+.story { margin-top: 6px; font-size: var(--fs-sm); }
+.story__text { color: var(--text); line-height: 1.55; overflow-wrap: anywhere; }
+.story__source { margin-top: 4px; font-size: var(--fs-xs); color: var(--text-subtle); }
+/* A bigger area to tap, without moving the text */
+.story__source a { padding-block: 8px; white-space: nowrap; }
+.story__note { color: var(--text-subtle); }
+.story__status { display: flex; align-items: center; gap: 8px; color: var(--text-subtle); }
+.spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid var(--green-line);
+  border-top-color: var(--green);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+/* Grey lines about as tall as a finished description, so the page moves less */
+.story__lines { margin-top: 10px; display: grid; gap: 10px; padding-bottom: 6px; }
+.story__lines span { height: 10px; border-radius: 5px; background: var(--green-soft); }
+.story__lines span:last-child { width: 60%; }
 
 .tags { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .tag {

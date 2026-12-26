@@ -4,6 +4,8 @@
    2. The server answers one JSON message per line: progress messages while
       it works, then the finished trip (or an error).
    3. We draw the trip as a timeline and on the Leaflet map.
+   4. After the trip, one more message arrives for each stop's description.
+      Until then that stop shows "Writing description".
 
    Everything that comes from outside (place names, descriptions, addresses)
    is put on the page with textContent, never as HTML. */
@@ -283,6 +285,53 @@ function placeItem(kind, place) {
       rainWarning(place.weather)));
 }
 
+/* The description of a stop has four looks: loading, ready, nothing found and
+   not available. */
+function storyLoading(stop) {
+  return el("div", { class: "story", "data-story": stop.number, "aria-live": "polite", "aria-busy": "true" },
+    el("p", { class: "story__status" }, el("span", { class: "spinner", "aria-hidden": "true" }), "Writing description…"),
+    el("div", { class: "story__lines", "aria-hidden": "true" }, el("span"), el("span"), el("span")));
+}
+
+function fillStory(story, ...content) {
+  story.replaceChildren(...content);
+  story.setAttribute("aria-busy", "false");
+}
+
+const storyNote = (text) => el("p", { class: "story__note" }, text);
+
+function newTabLink(url, text, title) {
+  return el("a", { href: safeUrl(url), target: "_blank", rel: "noopener noreferrer", title }, text,
+    el("span", { class: "visually-hidden" }, " (opens in a new tab)"));
+}
+
+function showDescription(message) {
+  const story = states.result.querySelector(`[data-story="${Number(message.stop)}"]`);
+  if (!story) return;
+  if (!message.found) {
+    fillStory(story, storyNote("No travel guide information for this stop."));
+    return;
+  }
+  fillStory(story,
+    el("p", { class: "story__text" }, message.text),
+    el("p", { class: "story__source" },
+      message.quoted ? "Quoted from " : "Written by AI from ",
+      newTabLink(message.url, message.source, `${message.page} on ${message.source}`),
+      ", ",
+      newTabLink("https://creativecommons.org/licenses/by-sa/4.0/", message.licence)));
+}
+
+/* Something went wrong with the descriptions. The trip itself stays as it is. */
+function descriptionsFailed(reason) {
+  const waiting = states.result.querySelectorAll('[data-story][aria-busy="true"]');
+  if (!waiting.length) return;
+  for (const story of waiting) fillStory(story, storyNote("Description not available right now."));
+  states.result.querySelector(".timeline").before(
+    el("p", { class: "notice", role: "status" }, icon("info"),
+      el("span", {}, el("strong", {}, "Stop descriptions are missing. "), reason,
+        " Your times, map and weather still work.")));
+}
+
 function stopItem(stop) {
   const wet = stop.weather.wet ? " is-wet" : "";
   const select = el("button", { class: "tl-select", type: "button", "aria-pressed": "false" },
@@ -301,6 +350,7 @@ function stopItem(stop) {
     el("div", { class: "tl-body" },
       el("h3", { class: "visually-hidden" }, `Stop ${stop.number}: ${stop.name}`),
       select,
+      storyLoading(stop),
       el("div", { class: "tags" }, settingTag(stop.setting),
         el("span", { class: "tag" }, icon("clock"), `Stay ${stop.stay_minutes} min, leave ${stop.leave}`)),
       weatherBlock(stop.weather),
@@ -464,14 +514,25 @@ async function planTrip() {
         if (!line.trim()) continue;
         const message = JSON.parse(line);
         if (message.type === "progress") showProgress(message.step, message.message);
-        if (message.type === "result") { finished = true; renderTrip(message.trip); }
+        if (message.type === "result") {
+          finished = true;
+          renderTrip(message.trip);
+          setBusy(false); // the trip is ready; only the descriptions still follow
+        }
+        if (message.type === "description") showDescription(message);
+        if (message.type === "descriptions_error") descriptionsFailed(message.message);
         if (message.type === "error") { finished = true; showError(message.message); }
       }
       if (done) break;
     }
     if (!finished) throw new Error("The connection to the planner was lost. Please try again.");
+    descriptionsFailed("The planner stopped before they were finished.");
   } catch (error) {
     if (request.signal.aborted) return; // a newer search replaced this one
+    if (finished) { // the trip is on the page already, so keep it
+      descriptionsFailed("The connection to the planner was lost.");
+      return;
+    }
     showError(error instanceof TypeError
       ? "We couldn't reach the planner. Check your internet connection and try again."
       : error.message);

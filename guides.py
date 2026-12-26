@@ -378,7 +378,7 @@ def _embed(texts, keep_alive="1m"):
     try:
         response = requests.post(f"{OLLAMA_URL}/api/embed", timeout=300, json={
             "model": EMBEDDING_MODEL, "input": texts, "keep_alive": keep_alive})
-    except requests.ConnectionError as error:
+    except requests.RequestException as error:
         raise GuideError("Can't reach Ollama. Check that it is running.") from error
     if response.status_code == 404:
         raise GuideError(f"The embedding model is missing. Run: ollama pull {EMBEDDING_MODEL}")

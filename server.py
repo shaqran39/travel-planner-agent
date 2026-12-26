@@ -7,11 +7,14 @@ It serves the website (the files in static/) and one API:
   POST /api/plan  with JSON {"start", "destination", "date", "time"}
 The answer is streamed as one JSON message per line ("NDJSON"):
   {"type": "progress", "step": "...", "message": "..."}   (many, while working)
-  {"type": "result", "trip": {...}}                       (once, at the end)
+  {"type": "result", "trip": {...}}                       (once, when it's planned)
   {"type": "error", "message": "..."}                     (instead, if it fails)
+After the result, the stops' descriptions follow as soon as each one is ready:
+  {"type": "description", "stop": 1, "found": true, "text": "...", ...}
+  {"type": "descriptions_error", "message": "..."}        (if they can't be written)
 
-The planning itself happens in trip.py; this file only passes messages along
-and turns the plan into JSON for the browser. What people type is used for
+The planning itself happens in trip.py and the writing in describe.py; this
+file only passes messages along and turns them into JSON for the browser. What people type is used for
 the plan and then forgotten: it isn't logged or saved by this server.
 """
 
@@ -28,6 +31,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from describe import describe_stops
+from guides import GuideError
 from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
 from trip import MINUTES_PER_STOP, TripProblem, clock_text, plan_from_text
@@ -42,6 +47,9 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 # One trip is planned at a time. The free services we use ask for light use,
 # and our cache files aren't made for two writers at once.
 planning_lock = threading.Lock()
+# Descriptions have their own lock: the AI also handles one trip at a time, but
+# someone else's trip can be planned in the meantime.
+writing_lock = threading.Lock()
 
 
 class TripRequest(BaseModel):
@@ -139,7 +147,44 @@ def _step(message):
     return "stops"
 
 
-def _plan_in_background(request, send):
+def _description_json(number, result):
+    """One description for the browser. number is the stop's number."""
+    if result["source"] is None:
+        return {"type": "description", "stop": number, "found": False}
+    site, page = result["source"].split(": ", 1)  # "Wikivoyage: Goulburn"
+    return {"type": "description", "stop": number, "found": True,
+            "text": result["description"], "quoted": result["made_by"] == "quote",
+            "source": site, "page": page, "url": result["url"],
+            "licence": result["licence"]}
+
+
+def _send_descriptions(stops, send, visitor_left):
+    """Send each stop's description when it's ready. The trip is already on
+    the visitor's screen, so problems here never become a trip error."""
+    progress_reporter.set(lambda message: None)  # the page shows its own status
+    try:
+        while not writing_lock.acquire(timeout=1):
+            if visitor_left.is_set():
+                return
+        try:
+            for position, result in describe_stops(stops):
+                send(_description_json(position + 1, result))
+                if visitor_left.is_set():  # don't keep the AI busy for nobody
+                    return
+        finally:
+            writing_lock.release()
+    except GuideError as error:
+        send({"type": "descriptions_error", "message": str(error)})
+    except (ServiceBusyError, requests.RequestException):
+        send({"type": "descriptions_error",
+              "message": "The travel guides aren't answering. Please try again later."})
+    except Exception:
+        traceback.print_exc()
+        send({"type": "descriptions_error",
+              "message": "Something went wrong while writing them."})
+
+
+def _plan_in_background(request, send, visitor_left):
     """Runs in its own thread, so the server stays free while it works."""
     def report(message):
         message = message.strip()
@@ -155,6 +200,7 @@ def _plan_in_background(request, send):
             send({"type": "result", "trip": trip_json(plan)})
         finally:
             planning_lock.release()
+        _send_descriptions([row["stop"] for row in plan["rows"]], send, visitor_left)
     except TripProblem as problem:
         send({"type": "error", "message": str(problem)})
     except (RouteServiceError, ServiceBusyError, WeatherServiceError,
@@ -187,15 +233,20 @@ def health():
 async def plan(request: TripRequest):
     loop = asyncio.get_running_loop()
     messages = asyncio.Queue()
+    visitor_left = threading.Event()
 
     def send(message):  # called from the planning thread
         loop.call_soon_threadsafe(messages.put_nowait, message)
 
-    threading.Thread(target=_plan_in_background, args=(request, send), daemon=True).start()
+    threading.Thread(target=_plan_in_background, args=(request, send, visitor_left),
+                     daemon=True).start()
 
     async def stream():
-        while (message := await messages.get()) is not None:
-            yield json.dumps(message, ensure_ascii=False) + "\n"
+        try:
+            while (message := await messages.get()) is not None:
+                yield json.dumps(message, ensure_ascii=False) + "\n"
+        finally:  # everything is sent, or the page was closed
+            visitor_left.set()
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store"})

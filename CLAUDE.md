@@ -24,8 +24,8 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
 
 4\. RAG: descriptions based on Wikivoyage text. guides.py finds the text
    (embeddings from embeddinggemma:300m in Ollama) and describe.py writes
-   the descriptions with the chosen model. Connecting them to the website
-   comes next.
+   the descriptions with the chosen model. The website shows them after the
+   trip, one by one. Done.
 
 5\. AI agents: stop finder, weather checker, schedule builder.
 

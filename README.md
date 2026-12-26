@@ -8,10 +8,10 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 
 ## Status
 
-Stages 1 to 3 are done: places, the driving route, stops along the way, the
-weather, and a website with a map. Stage 4 (RAG) is nearly done: `guides.py` finds
-matching text in Wikivoyage travel guides, and `describe.py` writes short
-descriptions from it. Next: showing them on the website.
+Stages 1 to 4 are done: places, the driving route, stops along the way, the
+weather, a website with a map, and RAG: `guides.py` finds matching text in
+Wikivoyage travel guides, `describe.py` writes short descriptions from it, and
+the website shows them. Next: AI agents.
 
 ## Setup (Windows, PowerShell)
 
@@ -22,6 +22,16 @@ pip install -r requirements.txt
 ```
 
 ## Run the website
+
+For the stop descriptions, [Ollama](https://ollama.com) must be running, with two
+models (about 4 GB, needed once). Without it, the rest of the website still works.
+
+```powershell
+ollama pull embeddinggemma:300m
+ollama pull qwen3.5:4b
+```
+
+Then start the server:
 
 ```powershell
 .venv\Scripts\Activate.ps1
@@ -42,6 +52,10 @@ route can take a few minutes; routes planned before are much quicker). Then:
 - a timeline of the day: arrival times, each stop's description, indoor or
   outdoor, the weather with an icon, a rain warning where rain or storms are
   likely, and a link to Wikipedia; then the destination and its weather
+- a longer description of each stop, written by AI from a travel guide, with a
+  link to its source. These appear one by one after the plan, about 10 seconds
+  each the first time and at once when they're saved. Stops around which no
+  guides are saved yet take longer.
 
 Selecting a stop in the timeline highlights it on the map, and the other way
 round. On a wide screen the form and timeline are on the left and the map
@@ -55,11 +69,16 @@ stays in view on the right; on tablets and phones it's one column.
    `trip.py`, in a separate thread so it can keep talking while it works.
 3. The answer is streamed back as one JSON message per line:
    `{"type": "progress", ...}` messages while it works, then one
-   `{"type": "result", "trip": {...}}` (or `{"type": "error", ...}`).
+   `{"type": "result", "trip": {...}}` (or `{"type": "error", ...}`). After the
+   result, the same answer stays open for the descriptions: one
+   `{"type": "description", "stop": 1, ...}` as soon as each is ready, or
+   `{"type": "descriptions_error", ...}` if they can't be written.
 4. `static/app.js` reads each line as it arrives, updates the progress steps,
-   and finally draws the timeline and the map.
+   draws the timeline and the map, and then fills in each description.
 
 Only one trip is planned at a time; a second visitor waits for the first.
+Descriptions are also written for one trip at a time, but don't hold up someone
+else's plan. If a visitor leaves, the writing stops after the current stop.
 What people type is used for the plan and isn't logged by the server.
 
 ## Try the parts in the terminal
@@ -196,8 +215,12 @@ about 3.3 GB). For each stop, `describe_stop(stop)`:
 3. Asks `qwen3.5:4b` for 2 or 3 sentences based only on that text (1 or 2 if
    the text is very short, so it has no reason to make something up).
 4. Checks the answer: numbers, names, dates, and claims or opinions such as
-   "free", "oldest" or "great" must be in the text. If something isn't, it asks
-   once more, and after that shows a short quote from the text instead.
+   "free", "oldest" or "great" must be in the text. If something isn't, or a
+   sentence is too long, it asks once more. If the facts are still wrong, it
+   shows a short quote from the text instead.
+
+Mistakes we know about in the guides are listed in `KNOWN_MISTAKES` and corrected
+before the model sees the text.
 
 Finished descriptions are saved for 30 days in `descriptions.json` (not uploaded
 to GitHub). A new one takes about 4 to 15 seconds. To use another AI model,
