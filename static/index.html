@@ -65,7 +65,13 @@
           <div class="input-wrap">
             <svg class="icon input-icon" aria-hidden="true"><use href="#i-start"/></svg>
             <input id="start" name="start" type="text" autocomplete="off" maxlength="200"
-                   placeholder="Address, town or landmark" required aria-describedby="start-error">
+                   autocorrect="off" spellcheck="false" enterkeyhint="search"
+                   placeholder="Address, town or landmark" required aria-describedby="start-error"
+                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="start-list">
+            <div class="suggest" id="start-suggest" hidden>
+              <p class="suggest__note" id="start-note" hidden></p>
+              <ul class="suggest__list" id="start-list" role="listbox" aria-label="Suggestions for the start"></ul>
+            </div>
           </div>
           <p class="field__error" id="start-error" hidden></p>
         </div>
@@ -75,19 +81,26 @@
           <div class="input-wrap">
             <svg class="icon input-icon" aria-hidden="true"><use href="#i-flag"/></svg>
             <input id="destination" name="destination" type="text" autocomplete="off" maxlength="200"
-                   placeholder="Address, town or landmark" required aria-describedby="destination-error">
+                   autocorrect="off" spellcheck="false" enterkeyhint="search"
+                   placeholder="Address, town or landmark" required aria-describedby="destination-error"
+                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="destination-list">
+            <div class="suggest" id="destination-suggest" hidden>
+              <p class="suggest__note" id="destination-note" hidden></p>
+              <ul class="suggest__list" id="destination-list" role="listbox" aria-label="Suggestions for the destination"></ul>
+            </div>
           </div>
           <p class="field__error" id="destination-error" hidden></p>
         </div>
 
-        <div class="field-row">
-          <div class="field" data-field="date">
-            <label for="date">Date</label>
-            <div class="input-wrap input-wrap--plain">
-              <input id="date" name="date" type="date" required aria-describedby="date-error">
-            </div>
-            <p class="field__error" id="date-error" hidden></p>
+        <div class="field" data-field="date">
+          <label for="date">Date</label>
+          <div class="input-wrap input-wrap--plain">
+            <input id="date" name="date" type="date" required aria-describedby="date-error">
           </div>
+          <p class="field__error" id="date-error" hidden></p>
+        </div>
+
+        <div class="field-row">
           <div class="field" data-field="time">
             <label for="time">Leave at</label>
             <div class="input-wrap input-wrap--plain">
@@ -95,8 +108,15 @@
             </div>
             <p class="field__error" id="time-error" hidden></p>
           </div>
+          <div class="field" data-field="arrive">
+            <label for="arrive">Arrive by</label>
+            <div class="input-wrap input-wrap--plain">
+              <input id="arrive" name="arrive" type="time" value="19:00" step="900" required aria-describedby="arrive-error">
+            </div>
+            <p class="field__error" id="arrive-error" hidden></p>
+          </div>
         </div>
-        <p class="hint">Times are local to the start.</p>
+        <p class="hint">Local times at the start and at the destination.</p>
 
         <button class="button button--primary" id="plan-button" type="submit">
           <span class="button__label">Plan my trip</span>
@@ -122,7 +142,7 @@
         <svg class="icon state__icon" aria-hidden="true"><use href="#i-route"/></svg>
         <h2 class="state__title">Your itinerary will appear here</h2>
         <ul class="feature-list">
-          <li><svg class="icon" aria-hidden="true"><use href="#i-flag"/></svg>Four of the best stops, spread along the drive</li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-flag"/></svg>As many good stops as fit before you want to arrive</li>
           <li><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Arrival times, with 45 minutes at each stop</li>
           <li><svg class="icon" aria-hidden="true"><use href="#i-partly-cloudy"/></svg>The weather when you get there, with rain warnings</li>
         </ul>
@@ -154,7 +174,8 @@
     <footer class="credits">
       <p><strong>Data sources.</strong>
         Places, roads and map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> (ODbL),
-        found with <a href="https://nominatim.openstreetmap.org/">Nominatim</a> and
+        found with <a href="https://photon.komoot.io/">Photon</a>,
+        <a href="https://nominatim.openstreetmap.org/">Nominatim</a> and
         <a href="https://overpass-api.de/">Overpass</a>.
         Driving routes by <a href="https://project-osrm.org/">OSRM</a>.
         Longer stop descriptions are written by an AI model from

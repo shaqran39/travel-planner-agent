@@ -41,8 +41,16 @@ uvicorn server:app --port 8000
 Then open <http://localhost:8000> in your browser. Press Ctrl+C in PowerShell
 to stop the server.
 
-Type a start and a destination, pick a date and a departure time, and press
-**Plan my trip**. While it works you see live progress in four steps (a new
+Type a start and a destination, pick a date, when you leave and when you want to
+arrive at the latest (7 PM unless you change it), and press **Plan my trip**.
+
+Matching Australian places appear as you type, after 3 letters and a short pause.
+Pick one with the mouse, a finger, or the arrow keys and Enter, and the trip uses
+its exact location. Small typos are fine. If you don't pick one and the text could
+mean several places, the page asks which one you mean. If a house number isn't in
+the map data, it says so and offers the street.
+
+ While it works you see live progress in four steps (a new
 route can take a few minutes; routes planned before are much quicker). Then:
 
 - the matched addresses, so you can check they're the right places
@@ -64,12 +72,14 @@ stays in view on the right; on tablets and phones it's one column.
 ### How the website and server talk
 
 1. The browser sends the form to `POST /api/plan` as JSON:
-   `{"start", "destination", "date", "time"}`.
-2. The server (`server.py`) plans the trip with `plan_from_text()` from
-   `trip.py`, in a separate thread so it can keep talking while it works.
+   `{"start", "destination", "date", "time", "arrive_by"}`. The start and
+   destination hold the typed text and the picked suggestion, if there is one.
+2. The server (`server.py`) looks up places that weren't picked with `places.py`,
+   then plans the trip with `plan_day()` from `trip.py`, in a separate thread so it can keep talking while it works.
 3. The answer is streamed back as one JSON message per line:
    `{"type": "progress", ...}` messages while it works, then one
-   `{"type": "result", "trip": {...}}` (or `{"type": "error", ...}`). After the
+   `{"type": "result", "trip": {...}}` (or `{"type": "error", ...}`, or
+   `{"type": "choose", ...}` with close matches if a place isn't clear). After the
    result, the same answer stays open for the descriptions: one
    `{"type": "description", "stop": 1, ...}` as soon as each is ready, or
    `{"type": "descriptions_error", ...}` if they can't be written.
@@ -79,7 +89,10 @@ stays in view on the right; on tablets and phones it's one column.
 Only one trip is planned at a time; a second visitor waits for the first.
 Descriptions are also written for one trip at a time, but don't hold up someone
 else's plan. If a visitor leaves, the writing stops after the current stop.
-What people type is used for the plan and isn't logged by the server.
+
+Suggestions come from `POST /api/suggest`, which asks Photon. What people type is
+sent to Photon (or Nominatim, if Photon is down) to find the place, but this
+server doesn't log or save it.
 
 ## Try the parts in the terminal
 
@@ -131,15 +144,26 @@ python trip.py
 The whole day trip. Type a start, a destination, a date (`today`, `tomorrow`,
 `23/12/2026` or `2026-12-23`) and a departure time (`8:00`, `8 AM` or `14:30`).
 "Today" and "tomorrow" mean the date at the start, which can differ from your
-computer's date if you're in another time zone. The script picks 4 stops spread
-along the drive and prints a timetable: each stop's arrival and leaving time,
+computer's date if you're in another time zone. Last, type when you want to arrive
+at the latest. The script fits in as many good stops as the time allows and prints a timetable: each stop's arrival and leaving time,
 whether it's indoor or outdoor, and the weather there, then the arrival at the
 destination. A last line checks that the times add up.
 
 How arrival times are estimated:
-- Driving: the route's driving time, shared out by how far along the route each stop is.
-- Detours: 10 minutes per stop plus 3 minutes per km the stop is off the main road.
-- 45 minutes at each stop.
+- Driving: OSRM's driving times for the real route through every stop, without traffic.
+- 5 minutes to park and 45 minutes to look around at each stop.
+
+How the stops are chosen:
+- A stop must be popular enough on Wikipedia for its kind: a museum needs fewer
+  views than an old building or a city park (`GOOD_VIEWS` in `stops.py`).
+- It must bring you closer to the destination, so nothing backwards or right next
+  to the start. It may add at most 45 minutes of driving.
+- Museums, galleries, zoos, theme parks and attractions are only visited from 9:00 to 17:00.
+  These are typical hours, not each place's real opening hours.
+- At most 2 stops in each eighth of the drive. From the rest, the script picks the
+  combination that gives the best day before your arrive-by time.
+- Weak stops are left out, even if that leaves time over. If the drive alone takes
+  too long, it says so and gives the earliest arrival.
 
 A date in the past is refused. For dates more than 16 days ahead the plan is
 still made, but it says clearly that there is no forecast yet.
@@ -232,7 +256,12 @@ of date. That's why every description comes with its source and a link.
 
 ## Data sources and credits
 
-- Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
+- Suggestions and place search on the website: [Photon](https://photon.komoot.io/) by
+  komoot, using map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+  (ODbL). Its public server may be used for projects if you're fair; heavy use is
+  slowed down and it isn't guaranteed to be available. We send at most one request
+  per second, only after a pause in typing, and wait when asked to slow down.
+- Place search in the terminal, and on the website if Photon is down: [Nominatim](https://nominatim.openstreetmap.org/), using
   map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
   available under the Open Database License (ODbL). We follow the
   [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/):
@@ -276,6 +305,6 @@ of date. That's why every description comes with its source and a link.
   (SIL Open Font License).
 - Weather: [Weather data by Open-Meteo.com](https://open-meteo.com/), licensed under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Free for non-commercial use;
-  we follow its [terms](https://open-meteo.com/en/terms): two requests per trip (a
-  small one for the start's time zone, then one for every place's weather), well
+  we follow its [terms](https://open-meteo.com/en/terms): three requests per trip (two
+  small ones for the time zones of the start and destination, then one for every place's weather), well
   under 10,000 requests a day, and no API key needed.

@@ -11,7 +11,7 @@ import requests
 
 from geocode import USER_AGENT, geocode
 
-OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
+OSRM_URL = "https://router.project-osrm.org"
 
 # The OSRM demo server allows at most 1 request per second.
 MIN_SECONDS_BETWEEN_REQUESTS = 1.0
@@ -22,14 +22,9 @@ class RouteServiceError(Exception):
     """The route server could not be reached or sent back an error."""
 
 
-def get_route(start_lat, start_lon, end_lat, end_lon):
-    """Ask OSRM for the driving route between two points.
-
-    Returns a dict with the distance in km, the driving time in minutes and
-    the route's points as (latitude, longitude) pairs.
-    Returns None if there is no driving route between the points.
-    Raises RouteServiceError if the server is down or answers with an error.
-    """
+def _ask_osrm(service, places, params):
+    """Send one polite request. places is a list of (latitude, longitude).
+    Returns the answer, or None if the places aren't connected by road."""
     global _last_request_time
 
     wait = MIN_SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time)
@@ -37,14 +32,10 @@ def get_route(start_lat, start_lon, end_lat, end_lon):
         time.sleep(wait)
 
     # OSRM wants longitude first, then latitude.
-    coordinates = f"{start_lon},{start_lat};{end_lon},{end_lat}"
-    params = {
-        "overview": "full",       # every point along the road, not a rough outline
-        "geometries": "geojson",  # points as a plain list of [lon, lat]
-    }
+    coordinates = ";".join(f"{lon},{lat}" for lat, lon in places)
     try:
         response = requests.get(
-            f"{OSRM_URL}/{coordinates}",
+            f"{OSRM_URL}/{service}/v1/driving/{coordinates}",
             params=params,
             headers={"User-Agent": USER_AGENT},
             timeout=20,
@@ -67,13 +58,45 @@ def get_route(start_lat, start_lon, end_lat, end_lon):
         message = data.get("message", f"HTTP {response.status_code}")
         raise RouteServiceError(f"The route server returned an error: {code} ({message}).")
 
+    return data
+
+
+def get_route(start_lat, start_lon, end_lat, end_lon, via=()):
+    """Ask OSRM for the driving route between two points, passing through the
+    (latitude, longitude) pairs in via.
+
+    Returns a dict with the distance in km, the driving time in minutes, the
+    route's points as (latitude, longitude) pairs, and "leg_minutes": the
+    driving time of each part (start to first stop, and so on).
+    Returns None if there is no driving route between the points.
+    Raises RouteServiceError if the server is down or answers with an error.
+    """
+    data = _ask_osrm("route", [(start_lat, start_lon), *via, (end_lat, end_lon)], {
+        "overview": "full",       # every point along the road, not a rough outline
+        "geometries": "geojson",  # points as a plain list of [lon, lat]
+        "continue_straight": "false",  # you may turn around at a stop
+    })
+    if data is None:
+        return None
     route = data["routes"][0]
     points = [(lat, lon) for lon, lat in route["geometry"]["coordinates"]]
     return {
         "distance_km": route["distance"] / 1000,
         "duration_minutes": route["duration"] / 60,
         "points": points,
+        "leg_minutes": [leg["duration"] / 60 for leg in route["legs"]],
     }
+
+
+def get_drive_minutes(places):
+    """Driving times between all these (latitude, longitude) places, in one
+    request. result[a][b] is the minutes from place a to place b, or None if
+    you can't drive there."""
+    data = _ask_osrm("table", places, {"annotations": "duration"})
+    if data is None:
+        raise RouteServiceError("The route server found no roads near the stops.")
+    return [[None if seconds is None else seconds / 60 for seconds in row]
+            for row in data["durations"]]
 
 
 def format_duration(minutes):

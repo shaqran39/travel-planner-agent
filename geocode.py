@@ -38,8 +38,9 @@ def _save_cache(cache):
     CACHE_FILE.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def _ask_nominatim(query):
-    """Ask Nominatim about one search text. Returns the best match, or None."""
+def _ask_nominatim(query, save=True):
+    """Ask Nominatim about one search text. Returns the best match, or None.
+    With save=False the text isn't written to the cache file."""
     global _last_request_time
 
     cache = _load_cache()
@@ -69,8 +70,9 @@ def _ask_nominatim(query):
     best = results[0] if results else None
 
     # Save the answer (even "nothing found") so a repeat costs no request.
-    cache[key] = best
-    _save_cache(cache)
+    if save:
+        cache[key] = best
+        _save_cache(cache)
     return best
 
 
@@ -89,16 +91,17 @@ def _simpler_versions(text):
     return versions
 
 
-def geocode(text):
+def geocode(text, save=True):
     """Find coordinates for an Australian place.
 
     Returns a dict with latitude, longitude, the full matched address and
     whether the match is only approximate. Returns None if nothing is found.
+    save=False is for the website, which doesn't save what people type.
     """
     starts_with_number = bool(re.match(r"^\s*\d", text))
 
     for i, query in enumerate([text] + _simpler_versions(text)):
-        place = _ask_nominatim(query)
+        place = _ask_nominatim(query, save)
         if place is None:
             continue
 

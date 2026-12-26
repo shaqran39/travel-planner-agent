@@ -1,24 +1,33 @@
-"""Plan a one-day road trip: a start, a destination, a date and a departure
-time in; a timetable with 4 stops, arrival times and weather out.
+"""Plan a one-day road trip: a start, a destination, a date, a departure time
+and a latest arrival time in; a timetable with as many good stops as fit, their
+arrival times and the weather out.
 
 Uses route.py (places and driving route), stops.py (tourist spots) and
 weather.py (forecasts).
 """
 
+import math
 import re
 from datetime import date, datetime, time, timedelta
 
 import requests
 
-from geocode import geocode
-from route import RouteServiceError, ask_for_place, format_duration, get_route
+from route import (RouteServiceError, ask_for_place, format_duration, get_drive_minutes,
+                   get_route)
 from stops import ServiceBusyError, find_stops, say
 from weather import FORECAST_DAYS, WeatherServiceError, describe, get_weather, timezone_at
 
-STOPS_PER_DAY = 4            # 8 is too many for one day
 MINUTES_PER_STOP = 45        # time spent at each stop
-DETOUR_FIXED_MINUTES = 10    # leaving the main road, parking, getting back on
-DETOUR_MINUTES_PER_KM = 3    # per km off the road: 2 km (there and back) at about 40 km/h
+PARKING_MINUTES = 5          # finding a place to park at each stop
+MAX_EXTRA_DRIVE_MINUTES = 45  # a stop may add at most this much driving
+SAFETY_MINUTES = 3           # keep this much free, as times are rounded
+# We don't know real opening hours, so we use typical ones for these places.
+VISITING_HOURS = (9 * 60, 17 * 60)  # arrive from 9:00, leave by 17:00
+CLOSES_AT_NIGHT = {"Museum", "Art gallery", "Zoo", "Theme park", "Tourist attraction"}
+DEFAULT_ARRIVE_BY = time(19, 0)
+STOPS_PER_SECTION = 2        # at most this many in each eighth of the drive, for variety
+SPARE_TIME_MINUTES = 90      # mention time left over if it's at least this much
+MIN_TRIP_KM = 0.5            # closer than this is the same place
 
 
 # ---------- Reading the date and time ----------
@@ -116,45 +125,95 @@ def check_departure(departure):
     return None, None
 
 
+# ---------- Choosing the stops ----------
+
+def choose_stops(good_stops, start, end, departure, minutes):
+    """Pick the stops that make the best day in this many minutes, driving
+    after departure, driving included. Returns them in driving order.
+    good_stops must be sorted with the best first.
+
+    Every stop counts for 1 point, plus up to about 1 more for being popular.
+    So more stops usually win, but not by swapping a favourite for two that
+    hardly anyone visits.
+    """
+    per_section, options = {}, []
+    for stop in good_stops:
+        per_section[stop["section"]] = per_section.get(stop["section"], 0) + 1
+        if per_section[stop["section"]] <= STOPS_PER_SECTION:
+            options.append(stop)
+    if not options:
+        return []
+    options.sort(key=lambda stop: stop["km_along"])
+
+    # Real driving times between the start (0), the options and the end (last).
+    places = [start, *options, end]
+    drive = get_drive_minutes([(p["latitude"], p["longitude"]) for p in places])
+    last = len(places) - 1
+
+    def leg(a, b):
+        return math.inf if drive[a][b] is None else math.ceil(drive[a][b])
+
+    leave_at = departure.hour * 60 + departure.minute  # minutes after midnight
+
+    def is_open(stop, left):
+        """Is a place likely open, if we leave it this long after departure?"""
+        if stop["kind"] not in CLOSES_AT_NIGHT:
+            return True
+        opens, closes = VISITING_HOURS
+        return leave_at + left - MINUTES_PER_STOP >= opens and leave_at + left <= closes
+
+    # best[place] = {minutes used on arrival: (points, stops so far)}. We go
+    # through the places in driving order and keep the best way to reach each
+    # one at each time, so we don't have to try every possible combination.
+    best = {0: {0: (0.0, [])}}
+    for here in range(1, last + 1):
+        best[here] = {}
+        if here < last:
+            stop = options[here - 1]
+            if leg(0, here) + leg(here, last) - leg(0, last) > MAX_EXTRA_DRIVE_MINUTES:
+                continue
+            points, cost, visit = 1 + math.log10(1 + stop["page_views"]) / 3, (
+                PARKING_MINUTES + MINUTES_PER_STOP), [stop]
+        else:
+            points, cost, visit = 0, 0, []
+        for before in range(here):
+            for used, (total, stops) in best[before].items():
+                now = used + leg(before, here) + cost
+                if here < last and not is_open(stop, now):
+                    continue
+                if now <= minutes and total + points > best[here].get(now, (-1,))[0]:
+                    best[here][now] = (total + points, stops + visit)
+    # The most points; if that's equal, the shortest day.
+    ways = sorted(best[last].items(), key=lambda way: (-way[1][0], way[0]))
+    return ways[0][1][1] if ways else []
+
+
 # ---------- Working out the times ----------
 
 def plan_times(route, stops, departure):
     """Work out arrival and leaving times, in whole minutes after departure.
 
-    Driving time to a stop is the route's driving time, shared out by how far
-    along the route the stop is. Each stop adds a detour (to get off the main
-    road and back) and MINUTES_PER_STOP at the stop.
+    route is the drive through all the stops. Each stop takes the drive there,
+    PARKING_MINUTES to park and MINUTES_PER_STOP to look around.
     """
-    total_drive = round(route["duration_minutes"])
-    clock = 0          # minutes since departure
-    driven = 0         # driving minutes used so far (along the main route)
+    legs = [round(minutes) for minutes in route["leg_minutes"]]
+    clock = 0  # minutes since departure
     rows = []
-    for stop in stops:
-        share = min(stop["km_along"] / route["distance_km"], 1)
-        drive_to_here = round(total_drive * share)
-        detour = round(DETOUR_FIXED_MINUTES + DETOUR_MINUTES_PER_KM * stop["distance_from_road_km"])
-        detour_in = detour // 2           # half the detour on the way in...
-        detour_out = detour - detour_in   # ...half on the way back to the road
-
-        clock += (drive_to_here - driven) + detour_in
-        arrive = clock
-        clock += MINUTES_PER_STOP + detour_out
-        rows.append({"stop": stop, "arrive": arrive, "leave": clock,
-                     "drive": drive_to_here - driven, "detour": detour})
-        driven = drive_to_here
-
-    clock += total_drive - driven
+    for stop, drive in zip(stops, legs):
+        arrive = clock + drive + PARKING_MINUTES
+        clock = arrive + MINUTES_PER_STOP
+        rows.append({"stop": stop, "drive": drive,
+                     "arrive_at": departure + timedelta(minutes=arrive),
+                     "leave_at": departure + timedelta(minutes=clock)})
+    clock += legs[-1]
     totals = {
-        "drive": total_drive,
-        "detours": sum(r["detour"] for r in rows),
+        "drive": sum(legs),
+        "parking": PARKING_MINUTES * len(rows),
         "at_stops": MINUTES_PER_STOP * len(rows),
         "trip": clock,
     }
     # The pieces must add up to the whole trip.
-    assert totals["drive"] + totals["detours"] + totals["at_stops"] == totals["trip"]
-    for r in rows:
-        r["arrive_at"] = departure + timedelta(minutes=r["arrive"])
-        r["leave_at"] = departure + timedelta(minutes=r["leave"])
+    assert totals["drive"] + totals["parking"] + totals["at_stops"] == totals["trip"]
     return rows, departure + timedelta(minutes=clock), totals
 
 
@@ -172,8 +231,8 @@ def show_timetable(start, end, route, departure, rows, arrival, totals, weather)
     home = departure.tzname()
     w_start, *w_stops, w_end = weather
     print(f"\n=== Your day trip, {departure:%A %d %B %Y} ===")
-    print(f"{route['distance_km']:.0f} km, {format_duration(route['duration_minutes'])} "
-          f"of driving without stops. Times are local ({home}).\n")
+    print(f"{route['distance_km']:.0f} km, {format_duration(totals['drive'])} "
+          f"of driving. Times are local ({home}).\n")
 
     print(f"{clock_text(departure, w_start, home):<7}  Leave {start['label']}")
     if w_start:
@@ -183,7 +242,7 @@ def show_timetable(start, end, route, departure, rows, arrival, totals, weather)
         print(f"\n{clock_text(row['arrive_at'], w, home):<7}  Stop {number}: {stop['name']}  "
               f"[{stop['setting']}]")
         print(f"{'':7}  {stop['description']}")
-        print(f"{'':7}  {row['drive']} min drive + {row['detour'] // 2} min detour to get here "
+        print(f"{'':7}  {row['drive']} min drive + {PARKING_MINUTES} min to park "
               f"({stop['distance_from_road_km']} km off the road). "
               f"Stay {MINUTES_PER_STOP} min, leave at {row['leave_at']:%H:%M}.")
         if w:
@@ -193,7 +252,7 @@ def show_timetable(start, end, route, departure, rows, arrival, totals, weather)
     if w_end:
         print(f"{'':7}  Weather: {describe(w_end)}")
 
-    print(f"\nCheck: {totals['drive']} min driving + {totals['detours']} min of detours + "
+    print(f"\nCheck: {totals['drive']} min driving + {totals['parking']} min to park + "
           f"{totals['at_stops']} min at stops = {totals['trip']} min "
           f"({format_duration(totals['trip'])}). "
           f"{departure:%H:%M} + {format_duration(totals['trip'])} = {arrival:%H:%M}.")
@@ -211,13 +270,18 @@ def main():
     departure = ask_departure(zone)
     if departure is None:
         return 1
-
-    plan = plan_trip(start, end, departure)
-    if plan is None:
-        print("Sorry, there is no driving route between those places.")
+    arrive_by = ask_until_valid("Arrive by (e.g. 19:00 or 7 PM): ", parse_time,
+                                "Try 19:00 or 7 PM.")
+    if arrive_by is None:
         return 1
-    if not plan["rows"]:
-        print("No tourist spots found along this route, so the plan has no stops.")
+
+    try:
+        plan = plan_trip(start, end, departure, arrive_by)
+    except TripProblem as problem:
+        print(f"\n{problem}")
+        return 1
+    if plan["stops_note"]:
+        print(f"\n{plan['stops_note']}")
     if plan["weather_error"]:
         print(f"\n{plan['weather_error']} The plan is shown without weather.")
     show_timetable(start, end, plan["route"], departure, plan["rows"], plan["arrival"],
@@ -225,24 +289,61 @@ def main():
     return 0
 
 
-def plan_trip(start, end, departure):
+def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
     """Plan the day: route, stops, times and weather.
 
-    start and end are results of geocode(); departure is a datetime with the
-    start's time zone. Returns None if there is no driving route, otherwise
-    a dict with "route", "rows" (one per stop, see plan_times), "arrival",
-    "totals", "weather" (start, each stop, destination; None if unavailable)
+    start and end are results of geocode() or places.to_place(); departure is a
+    datetime with the start's time zone; arrive_by is a time on the same day,
+    local to the destination. Raises TripProblem if there is no driving route
+    or not enough time to drive it. Otherwise returns a dict with "latest" (the
+    arrive_by moment), "stops_note" (a message about the stops, or None),
+    "route" (through all the stops), "rows" (one per stop, see plan_times), "arrival", "totals", "weather" (start, each stop, destination; None if unavailable)
     and "weather_error" (a message, or None).
     Progress messages go through stops.say().
     """
     say("Getting the driving route...")
     route = get_route(start["latitude"], start["longitude"], end["latitude"], end["longitude"])
     if route is None:
-        return None
+        raise TripProblem("There's no driving route between those places.")
+    if route["distance_km"] < MIN_TRIP_KM:
+        raise TripProblem("The start and destination are the same place, or right next to "
+                          "each other. Please choose two different places.")
+
+    end_zone = timezone_at(end["latitude"], end["longitude"])
+    latest = datetime.combine(departure.date(), arrive_by, tzinfo=end_zone)
+    drive = round(route["duration_minutes"])
+    minutes = (latest.timestamp() - departure.timestamp()) / 60
+    if minutes < drive:
+        earliest = (departure + timedelta(minutes=drive)).astimezone(end_zone)
+        raise TripProblem(
+            f"There isn't enough time for this drive. Without any stops it takes "
+            f"{format_duration(drive)}, so leaving at {departure:%H:%M} you'd arrive around "
+            f"{earliest:%H:%M}{' the next day' if earliest.date() > latest.date() else ''}, "
+            f"after your arrive-by time of {latest:%H:%M}. Leave earlier or arrive later.")
     say(f"Route: {route['distance_km']:.0f} km. Looking for stops...")
 
-    stops = find_stops(route["points"], number_of_stops=STOPS_PER_DAY)["best"]
+    good = find_stops(route["points"])["good"]
+    stops = choose_stops(good, start, end, departure, minutes - SAFETY_MINUTES)
+    if stops:  # the real drive, through every stop
+        say("Working out the drive through the stops...")
+        route = get_route(start["latitude"], start["longitude"], end["latitude"],
+                          end["longitude"], [(s["latitude"], s["longitude"]) for s in stops])
+        if route is None:
+            raise RouteServiceError("No route through the stops.")
     rows, arrival, totals = plan_times(route, stops, departure)
+
+    spare = round((latest - arrival).total_seconds() / 60)
+    stops_note = None
+    if not good:
+        stops_note = ("We found no well-known sights along this route that are worth a "
+                      "detour, so this is just the drive.")
+    elif not stops:
+        stops_note = ("There's no time for a stop if you want to arrive by "
+                      f"{latest:%H:%M}. Leave earlier or arrive later to add some.")
+    elif spare >= SPARE_TIME_MINUTES:
+        stops_note = (f"You'd arrive {format_duration(spare)} before your arrive-by time. "
+                      "The other places we found are less popular, too far out of the way "
+                      "or probably closed by then, so we left them out.")
 
     # Weather for the start, every stop and the destination, in one request.
     say("Getting the weather forecast...")
@@ -256,44 +357,30 @@ def plan_trip(start, end, departure):
         weather_error = str(error)
         weather = [None] * len(places)
 
-    return {"route": route, "rows": rows, "arrival": arrival, "totals": totals,
-            "weather": weather, "weather_error": weather_error}
+    return {"latest": latest, "stops_note": stops_note, "route": route, "rows": rows,
+            "arrival": arrival, "totals": totals, "weather": weather,
+            "weather_error": weather_error}
 
 
 class TripProblem(Exception):
     """A reason the trip can't be planned, written for the user to read."""
 
 
-def plan_from_text(start_text, end_text, day, clock):
-    """Plan a trip from what someone typed: two place names, a date and a time.
+def plan_day(start, end, day, leave_at, arrive_by):
+    """Plan a trip between two places on a date (used by the website).
 
-    The time is local time at the start. Returns plan_trip()'s dict plus
-    "start", "end", "departure" and "note" (a message for the user, or None).
-    Raises TripProblem with a friendly message if the trip can't be planned.
-    Online services can still raise RouteServiceError, ServiceBusyError,
-    WeatherServiceError or requests.RequestException.
+    leave_at is local time at the start, arrive_by at the destination. Returns
+    plan_trip()'s dict plus "start", "end", "departure" and "note" (a message
+    for the user, or None). Raises TripProblem with a friendly message if the
+    trip can't be planned. Online services can still raise RouteServiceError,
+    ServiceBusyError, WeatherServiceError or requests.RequestException.
     """
-    if not start_text.strip() or not end_text.strip():
-        raise TripProblem("Please enter both a start and a destination.")
-
-    say("Finding your start and destination...")
-    start = geocode(start_text)
-    if start is None:
-        raise TripProblem("We couldn't find the start in Australia. "
-                          "Try adding the suburb or state.")
-    end = geocode(end_text)
-    if end is None:
-        raise TripProblem("We couldn't find the destination in Australia. "
-                          "Try adding the suburb or state.")
-
-    departure = datetime.combine(day, clock, tzinfo=timezone_at(start["latitude"], start["longitude"]))
+    zone = timezone_at(start["latitude"], start["longitude"])
+    departure = datetime.combine(day, leave_at, tzinfo=zone)
     problem, note = check_departure(departure)
     if problem:
         raise TripProblem(problem)
-
-    plan = plan_trip(start, end, departure)
-    if plan is None:
-        raise TripProblem("There's no driving route between those places.")
+    plan = plan_trip(start, end, departure, arrive_by)
     return {"start": start, "end": end, "departure": departure, "note": note, **plan}
 
 

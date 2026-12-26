@@ -30,13 +30,21 @@ WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 OVERPASS_CACHE = Path(__file__).parent / "overpass_cache.json"
 WIKI_CACHE = Path(__file__).parent / "wiki_cache.json"
 
-SEARCH_RADIUS_M = 10000      # look about 10 km either side of the road
+SEARCH_RADIUS_KM = 10        # look about 10 km either side of the road...
+SHORT_TRIP_RADIUS_SHARE = 1 / 4  # ...or a quarter of the drive, if that's less
 SIMPLIFY_TOLERANCE_KM = 0.5  # simplified route stays within 0.5 km of the real one
 NUMBER_OF_STOPS = 8          # sections of the drive, and stops in the best plan
 SHORTLIST_PER_SECTION = 3    # options per section for the AI agents later
 SKIP_NEAR_ENDS_KM = 10       # don't suggest places this close to the start or end...
+START_PROGRESS_SHARE = 0.08  # a stop must also bring you this share of the way closer...
+START_PROGRESS_MAX_KM = 30   # ...to the destination, but never more than this
 SHORT_TRIP_KM = 60           # ...but on trips shorter than this,
 SHORT_TRIP_SKIP_SHARE = 1 / 6  # skip only this share of the trip at each end
+# How many Wikipedia page views in 30 days make a stop worth a detour. Museums
+# and parks are made for visitors, so they need fewer than an old building.
+GOOD_VIEWS = {3: 30, 2: 60, 1: 200}  # promise (see _type_info) -> views
+# "Attractions" that are mostly something to drive past count as promise 1.
+PASS_BY_WORDS = {"bridge", "viaduct", "dam", "building", "station", "cemetery"}
 DETOUR_HALF_KM = 5           # a place this far off the road counts half as much
 NAME_LOOKUPS_PER_SECTION = 3  # unlinked places per section to look up by name
 NAME_MATCH_MAX_KM = 2        # a found page must be this close to the place...
@@ -47,13 +55,14 @@ SECONDS_BETWEEN_REQUESTS = 1.0  # one request at a time, at most one per second
 MAX_RETRIES = 4                 # when a server is busy, wait and try again
 BUSY_STATUS_CODES = (429, 502, 503, 504)
 
-# OpenStreetMap tags we ask for. Historic sites only count as "notable"
-# when they link to Wikipedia or Wikidata.
+# OpenStreetMap tags we ask for. Historic sites, parks and gardens only count
+# as "notable" when they link to Wikipedia or Wikidata.
 PLACE_FILTERS = [
     '["tourism"~"^(attraction|museum|gallery|viewpoint|zoo|theme_park)$"]',
     '["natural"="beach"]',
     '["historic"]["wikidata"]',
     '["historic"]["wikipedia"]',
+    '["leisure"~"^(park|garden)$"]["wikidata"]',
 ]
 PARK_FILTERS = [
     '["boundary"="national_park"]',
@@ -213,12 +222,12 @@ def simplify(points, tolerance_km=SIMPLIFY_TOLERANCE_KM):
 
 # ---------- Step 2: candidates from OpenStreetMap ----------
 
-def _overpass_places(simple):
+def _overpass_places(simple, radius_km=SEARCH_RADIUS_KM):
     """One Overpass request for every matching place near the whole route.
     Places come back as one point; national parks with their outline."""
     # "around" with a list of points means "near the line through them".
     coords = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in simple)
-    around = f"(around:{SEARCH_RADIUS_M},{coords})"
+    around = f"(around:{round(radius_km * 1000)},{coords})"
     places = "".join(f"nwr{f}{around};" for f in PLACE_FILTERS)
     parks = "".join(f"nwr{f}{around};" for f in PARK_FILTERS)
     query = (
@@ -291,6 +300,8 @@ def _type_info(tags):
         return "National park", "outdoor", 3
     if tags.get("natural") == "beach":
         return "Beach", "outdoor", 2
+    if tags.get("leisure") in ("park", "garden"):
+        return "Park or garden", "outdoor", 1
     historic = tags.get("historic", "")
     setting = "outdoor" if historic in OUTDOOR_HISTORIC else "unknown"
     return f"Historic site ({historic.replace('_', ' ')})", setting, 1
@@ -434,6 +445,15 @@ def _search_by_name(places):
 
 # ---------- Putting it together ----------
 
+def _is_good(kind, promise, description, views):
+    """True if a stop is worth a detour, judging by its kind and popularity."""
+    if kind == "Art gallery":  # many are shops, so they must be a bit better known
+        promise = 2
+    if promise == 2 and _words(description) & PASS_BY_WORDS:
+        promise = 1
+    return views >= GOOD_VIEWS[promise]
+
+
 def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
     """Find tourist spots along a route (a list of (lat, lon) points).
 
@@ -441,6 +461,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
       "best":      the top stop of each section (filled up to number_of_stops),
                    in driving order
       "shortlist": one entry per section, each with up to 3 options, best first
+      "good":      every stop that is worth a detour, best first
     """
     along = [0.0]
     for (lat1, lon1), (lat2, lon2) in zip(points, points[1:]):
@@ -455,9 +476,15 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
     simple_xy = [_flat(lat, lon, lat0) for lat, lon in simple]
 
     # Candidates from OpenStreetMap, without closed or private places.
-    elements = _overpass_places(simple)
+    radius_km = min(SEARCH_RADIUS_KM, max(1, total_km * SHORT_TRIP_RADIUS_SHARE))
+    elements = _overpass_places(simple, radius_km)
     candidates, skipped_closed, skipped_ends = [], 0, 0
     start, end = points[0], points[-1]
+    start_to_end = _distance_km(*start, *end)
+    # How much closer to the destination a stop must bring you. This leaves out
+    # stops that go sideways or backwards from the start.
+    progress_km = max(skip_km, min(START_PROGRESS_MAX_KM, total_km * START_PROGRESS_SHARE))
+    progress_km = min(progress_km, start_to_end / 2)  # for roads with a big loop
     for e in elements:
         tags = e["tags"]
         name = tags.get("name:en") or tags.get("name")
@@ -476,7 +503,9 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
         # nearest to the first or last skip_km of the drive.
         nearest = min(range(len(points)), key=lambda i: _distance_km(lat, lon, *points[i]))
         if (_distance_km(lat, lon, *start) < skip_km or _distance_km(lat, lon, *end) < skip_km
-                or along[nearest] < skip_km or along[nearest] > total_km - skip_km):
+                or along[nearest] < skip_km or along[nearest] > total_km - skip_km
+                or start_to_end - _distance_km(lat, lon, *end) < progress_km  # no progress
+                or _distance_km(lat, lon, *start) > start_to_end + skip_km):  # past the end
             skipped_ends += 1
             continue
 
@@ -497,7 +526,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
         })
     say(f"OpenStreetMap: {len(candidates)} named places kept "
         f"({skipped_closed} closed, disused or private; "
-        f"{skipped_ends} within {skip_km:.0f} km of the start or destination).")
+        f"{skipped_ends} too close to the start or destination, or the wrong way).")
 
     # Wikidata-only links -> English Wikipedia titles.
     qids = sorted({c["wikidata"] for c in candidates if not c["title"] and c["wikidata"]})
@@ -544,6 +573,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
             "km_along": round(c["km_along"], 1),
             "page_views": views,
             "section": section_of(c) + 1,
+            "good": _is_good(c["kind"], c["promise"], (page["description"] if page else ""), views),
             "_rank": (views / (1 + c["distance_from_road_km"] / DETOUR_HALF_KM),
                       c["promise"], -c["distance_from_road_km"]),
         }
@@ -572,7 +602,8 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
         if s not in best:
             best.append(s)
 
-    return {"best": sorted(best, key=lambda s: s["km_along"]), "shortlist": shortlist}
+    return {"best": sorted(best, key=lambda s: s["km_along"]), "shortlist": shortlist,
+            "good": [s for s in ranked if s["good"]]}
 
 
 if __name__ == "__main__":

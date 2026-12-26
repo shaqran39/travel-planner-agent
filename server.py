@@ -4,18 +4,23 @@ Run it with:  uvicorn server:app --port 8000
 Then open http://localhost:8000 in a browser.
 
 It serves the website (the files in static/) and one API:
-  POST /api/plan  with JSON {"start", "destination", "date", "time"}
-The answer is streamed as one JSON message per line ("NDJSON"):
+  POST /api/suggest  with JSON {"text", "near"}: places that match the text
+  POST /api/plan     with JSON {"start", "destination", "date", "time", "arrive_by"}
+The plan is streamed as one JSON message per line ("NDJSON"):
   {"type": "progress", "step": "...", "message": "..."}   (many, while working)
   {"type": "result", "trip": {...}}                       (once, when it's planned)
   {"type": "error", "message": "..."}                     (instead, if it fails)
+  {"type": "choose", "fields": {...}}                     (instead, if a typed place
+                                                           could mean several places)
 After the result, the stops' descriptions follow as soon as each one is ready:
   {"type": "description", "stop": 1, "found": true, "text": "...", ...}
   {"type": "descriptions_error", "message": "..."}        (if they can't be written)
 
 The planning itself happens in trip.py and the writing in describe.py; this
-file only passes messages along and turns them into JSON for the browser. What people type is used for
-the plan and then forgotten: it isn't logged or saved by this server.
+file only passes messages along and turns them into JSON for the browser. What
+people type is used for the search or plan and then forgotten: it isn't logged
+or saved by this server. That's also why /api/suggest is a POST: the server
+prints the address of every request, and a GET would have the text in it.
 """
 
 import asyncio
@@ -31,11 +36,12 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import places
 from describe import describe_stops
 from guides import GuideError
 from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
-from trip import MINUTES_PER_STOP, TripProblem, clock_text, plan_from_text
+from trip import MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, clock_text, plan_day
 from weather import WeatherServiceError, describe, rain_likely, weather_kind
 
 STATIC = Path(__file__).parent / "static"
@@ -52,11 +58,35 @@ planning_lock = threading.Lock()
 writing_lock = threading.Lock()
 
 
+class Point(BaseModel):
+    """A location in Australia."""
+    latitude: float = Field(ge=-44, le=-9)
+    longitude: float = Field(ge=112, le=154)
+
+
+class PickedPlace(Point):
+    """A suggestion that was chosen, sent back as we gave it."""
+    label: str = Field(max_length=200)
+    detail: str = Field(max_length=400)
+    approximate: bool = False
+
+
+class TypedPlace(BaseModel):
+    text: str = Field(max_length=200)
+    picked: PickedPlace | None = None  # None: typed without choosing a suggestion
+
+
 class TripRequest(BaseModel):
-    start: str = Field(max_length=200)
-    destination: str = Field(max_length=200)
+    start: TypedPlace
+    destination: TypedPlace
     date: date
     time: time
+    arrive_by: time
+
+
+class SuggestRequest(BaseModel):
+    text: str = Field(max_length=200)
+    near: Point | None = None  # the other end of the trip, if it's known
 
 
 # ---------- Turning a plan into JSON ----------
@@ -110,7 +140,7 @@ def trip_json(plan):
             "arrive": clock_text(row["arrive_at"], weather, home),
             "leave": f"{row['leave_at']:%H:%M}",
             "drive_minutes": row["drive"],
-            "detour_minutes": row["detour"] // 2,  # the half on the way in
+            "parking_minutes": PARKING_MINUTES,
             "stay_minutes": MINUTES_PER_STOP,
             "weather": _weather_json(weather),
         })
@@ -118,9 +148,11 @@ def trip_json(plan):
     return {
         "date_text": f"{departure:%A} {departure.day} {departure:%B %Y}",
         "timezone": home,
+        "arrive_by": f"{plan['latest']:%H:%M}",
+        "stops_note": plan["stops_note"],
         "distance_km": round(route["distance_km"]),
         "drive_minutes": totals["drive"],
-        "detour_minutes": totals["detours"],
+        "parking_minutes": totals["parking"],
         "stop_minutes": totals["at_stops"],
         "trip_minutes": totals["trip"],
         "last_drive_minutes": totals["drive"] - sum(s["drive_minutes"] for s in stops),
@@ -184,6 +216,27 @@ def _send_descriptions(stops, send, visitor_left):
               "message": "Something went wrong while writing them."})
 
 
+def _find_places(request):
+    """The start and destination of a request: (places, questions). A place
+    that isn't clear is missing from places, and has a question instead."""
+    found, questions = {}, {}
+    typed = {"start": request.start, "destination": request.destination}
+    for field, place in typed.items():
+        if place.picked:
+            found[field] = places.to_place(place.picked.model_dump())
+    for field, place in typed.items():
+        if field in found:
+            continue
+        # Prefer matches close to the other end of the trip, if that's known.
+        near = next(((p["latitude"], p["longitude"]) for p in found.values()), None)
+        match, options, message = places.match(place.text, near)
+        if match:
+            found[field] = match
+        else:
+            questions[field] = {"message": message, "options": options}
+    return found, questions
+
+
 def _plan_in_background(request, send, visitor_left):
     """Runs in its own thread, so the server stays free while it works."""
     def report(message):
@@ -192,11 +245,18 @@ def _plan_in_background(request, send, visitor_left):
 
     progress_reporter.set(report)  # this thread's progress goes to the browser
     try:
+        # Before waiting for a turn, so a question about a place comes quickly.
+        report("Finding your start and destination...")
+        found, questions = _find_places(request)
+        if questions:
+            send({"type": "choose", "fields": questions})
+            return
         if not planning_lock.acquire(blocking=False):
             report("Another trip is being planned. Yours will start as soon as it's done...")
             planning_lock.acquire()
         try:
-            plan = plan_from_text(request.start, request.destination, request.date, request.time)
+            plan = plan_day(found["start"], found["destination"], request.date,
+                            request.time, request.arrive_by)
             send({"type": "result", "trip": trip_json(plan)})
         finally:
             planning_lock.release()
@@ -227,6 +287,16 @@ def home():
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/api/suggest")
+def suggest(request: SuggestRequest):
+    near = (request.near.latitude, request.near.longitude) if request.near else None
+    try:
+        options, note = places.suggest(request.text, near)
+    except places.PlacesUnavailable:
+        return {"available": False, "options": [], "note": None}
+    return {"available": True, "options": options, "note": note}
 
 
 @app.post("/api/plan")

@@ -225,6 +225,37 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 /* Date and time boxes: the browser draws its own calendar and clock buttons. */
 .input-wrap--plain input { padding-left: 12px; padding-right: 8px; }
 
+/* Suggestions under the Start and Destination boxes */
+.suggest {
+  position: absolute;
+  z-index: 1500;          /* above the map */
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 340px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 20px rgba(22, 26, 24, 0.16);
+}
+.suggest[hidden] { display: none; }
+.suggest__note { padding: 10px 12px; font-size: var(--fs-sm); color: var(--text-muted); }
+.suggest__note + .suggest__list:not(:empty) { border-top: 1px solid var(--border); }
+.suggest__note[hidden] + .suggest__list { border-top: 0; }
+.suggest__option {
+  min-height: var(--tap);
+  padding: 7px 12px;
+  display: grid;
+  align-content: center;
+  cursor: pointer;
+}
+.suggest__option + .suggest__option { border-top: 1px solid var(--border); }
+.suggest__option:hover { background: var(--surface-muted); }
+.suggest__option[aria-selected="true"] { background: var(--green-soft); }
+.suggest__label { font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.suggest__detail { font-size: var(--fs-xs); color: var(--text-subtle); overflow-wrap: anywhere; }
+
 .field__error { color: var(--error); font-size: var(--fs-sm); }
 .hint { margin-top: -6px; font-size: var(--fs-xs); color: var(--text-subtle); }
 
@@ -441,7 +472,7 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 .stat { padding: 10px 12px; min-width: 0; }
 .stat + .stat { border-left: 1px solid var(--border); }
 .stat dt { font-size: var(--fs-xs); color: var(--text-subtle); }
-.stat dd { margin: 2px 0 0; font-size: var(--fs-md); font-weight: 700; font-variant-numeric: tabular-nums; }
+.stat dd { margin: 2px 0 0; font-size: var(--fs-base, 1rem); white-space: nowrap; font-weight: 700; font-variant-numeric: tabular-nums; }
 
 .places {
   margin-top: 16px;

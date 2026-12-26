@@ -1,5 +1,7 @@
 /* Australian Road Trip Planner: the browser side.
 
+   0. While you type a place, POST /api/suggest gives matching places. If you
+      pick one, its exact location is sent along with the trip.
    1. The form sends the trip to the server (POST /api/plan).
    2. The server answers one JSON message per line: progress messages while
       it works, then the finished trip (or an error).
@@ -266,9 +268,9 @@ function timeCell(text) {
   return el("div", { class: "tl-time" }, el("time", {}, clock), zone ? el("small", {}, zone) : null);
 }
 
-function legRow(driveMinutes, detourMinutes) {
+function legRow(driveMinutes, parkingMinutes) {
   const parts = [`${duration(driveMinutes)} drive`];
-  if (detourMinutes) parts.push(`${detourMinutes} min detour`);
+  if (parkingMinutes) parts.push(`${parkingMinutes} min to park`);
   return el("li", { class: "tl-leg", "aria-hidden": "true" },
     el("div", { class: "tl-leg__text" }, icon("car"), parts.join(" · ")));
 }
@@ -376,7 +378,7 @@ function renderTrip(trip) {
 
   result.append(
     el("div", { class: "summary" },
-      el("p", { class: "summary__date" }, `${trip.date_text} · times in ${trip.timezone}`),
+      el("p", { class: "summary__date" }, `${trip.date_text} · arrive by ${trip.arrive_by} · times in ${trip.timezone}`),
       el("h2", { class: "summary__title" }, trip.start.label, el("span", { class: "arrow" }, " to "), trip.end.label),
       stats,
       el("dl", { class: "places", "aria-label": "Matched addresses" },
@@ -388,24 +390,21 @@ function renderTrip(trip) {
     result.append(el("p", { class: "notice" }, icon("info"),
       "The weather service didn't answer, so the plan is shown without weather."));
   }
-  if (!trip.stops.length) {
-    result.append(el("p", { class: "notice" }, icon("info"),
-      "We didn't find any tourist spots along this route, so the plan has no stops."));
-  }
+  if (trip.stops_note) result.append(el("p", { class: "notice" }, icon("info"), trip.stops_note));
 
   const timeline = el("ol", { class: "timeline", "aria-label": "Itinerary" });
   timeline.append(placeItem("start", trip.start));
   for (const stop of trip.stops) {
-    timeline.append(legRow(stop.drive_minutes, stop.detour_minutes), stopItem(stop));
+    timeline.append(legRow(stop.drive_minutes, stop.parking_minutes), stopItem(stop));
   }
   timeline.append(legRow(trip.last_drive_minutes, 0), placeItem("end", trip.end));
   result.append(timeline);
 
   result.append(el("details", { class: "how" },
     el("summary", {}, "How the times are worked out"),
-    el("p", {}, "Driving time comes from the route and is shared out by how far along it each stop is. " +
-      "Each stop adds a short detour off the main road, and 45 minutes to look around."),
-    el("p", {}, `${trip.drive_minutes} min driving + ${trip.detour_minutes} min of detours + ` +
+    el("p", {}, "The driving times are for the real route through every stop, without traffic or breaks. " +
+      "Each stop adds 5 minutes to park and 45 minutes to look around."),
+    el("p", {}, `${trip.drive_minutes} min driving + ${trip.parking_minutes} min to park + ` +
       `${trip.stop_minutes} min at stops = ${duration(trip.trip_minutes)}. ` +
       `${trip.start.time.split(" ")[0]} + ${duration(trip.trip_minutes)} = ${trip.end.time.split(" ")[0]}.`)));
 
@@ -437,6 +436,175 @@ function showError(message) {
   setOverlay(routeLayer ? null : "Your route will appear here.");
 }
 
+/* ---------- Suggestions while typing ---------- */
+
+const TYPING_PAUSE_MS = 400;
+const MIN_LETTERS = 3;
+
+/* One box with suggestions. Works with the mouse, a finger and the keyboard
+   (arrow keys, Enter, Escape). picked is the chosen place, or null. */
+class PlaceBox {
+  constructor(name) {
+    this.input = $(name);
+    this.panel = $(`${name}-suggest`);
+    this.note = $(`${name}-note`);
+    this.list = $(`${name}-list`);
+    this.name = name;
+    this.picked = null;
+    this.options = [];
+    this.active = -1;       // the option the arrow keys are on
+    this.timer = null;
+    this.request = null;
+    this.afterPick = null;  // what to do once a place is chosen, if anything
+
+    this.input.addEventListener("input", () => this.typed());
+    this.input.addEventListener("keydown", (event) => this.key(event));
+    this.input.addEventListener("blur", () => this.close());
+    // Keep the cursor in the box when the list is pressed or scrolled.
+    this.panel.addEventListener("mousedown", (event) => event.preventDefault());
+    this.list.addEventListener("click", (event) => {
+      const option = event.target.closest("[role=option]");
+      if (option) this.pick(Number(option.dataset.index));
+    });
+  }
+
+  typed() {
+    this.picked = null;
+    this.stop();
+    this.close();
+    const text = this.input.value.trim();
+    if ((text.match(/\p{L}/gu) || []).length < MIN_LETTERS) return;
+    this.timer = setTimeout(() => this.search(text), TYPING_PAUSE_MS);
+  }
+
+  stop() {
+    clearTimeout(this.timer);
+    this.request?.abort();
+    this.request = null;
+  }
+
+  async search(text) {
+    const request = new AbortController();
+    this.request = request;
+    const other = boxes[this.name === "start" ? "destination" : "start"].picked;
+    try {
+      const response = await fetch("/api/suggest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, near: other && { latitude: other.latitude, longitude: other.longitude } }),
+        signal: request.signal,
+      });
+      if (!response.ok) return;
+      const answer = await response.json();
+      if (this.request !== request || document.activeElement !== this.input) return;
+      if (!answer.available) {
+        this.open([], "Suggestions aren't available right now. You can still type a place and plan your trip.");
+      } else {
+        this.open(answer.options, answer.options.length ? answer.note
+          : "No matching places yet. Check the spelling, or keep typing.");
+      }
+    } catch {
+      // A newer search replaced this one, or there's no connection. The trip
+      // itself still works without suggestions, so there's nothing to show.
+    }
+  }
+
+  open(options, note) {
+    this.options = options;
+    this.active = -1;
+    this.note.textContent = note || "";
+    this.note.hidden = !note;
+    this.list.replaceChildren(...options.map((option, i) =>
+      el("li", { class: "suggest__option", role: "option", id: `${this.name}-option-${i}`,
+        "data-index": i, "aria-selected": "false" },
+      el("span", { class: "suggest__label" }, option.label),
+      el("span", { class: "suggest__detail" }, option.detail))));
+    this.panel.hidden = false;
+    this.panel.scrollTop = 0;
+    this.input.setAttribute("aria-expanded", String(options.length > 0));
+    this.input.removeAttribute("aria-activedescendant");
+  }
+
+  close() {
+    this.panel.hidden = true;
+    this.input.setAttribute("aria-expanded", "false");
+    this.input.removeAttribute("aria-activedescendant");
+    this.active = -1;
+  }
+
+  /* Reopen the last list, for example after tapping outside it. */
+  reopen() {
+    if (this.panel.hidden && this.options.length && !this.picked) this.open(this.options, this.note.textContent);
+  }
+
+  move(step) {
+    const count = this.options.length;
+    if (!count) return;
+    this.active = this.active < 0 ? (step > 0 ? 0 : count - 1) : (this.active + step + count) % count;
+    [...this.list.children].forEach((item, i) => item.setAttribute("aria-selected", String(i === this.active)));
+    const item = this.list.children[this.active];
+    item.scrollIntoView({ block: "nearest" });
+    this.input.setAttribute("aria-activedescendant", item.id);
+  }
+
+  key(event) {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (this.panel.hidden) this.reopen();
+      this.move(event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "Enter" && !this.panel.hidden && this.active >= 0) {
+      event.preventDefault(); // choose, and don't send the form yet
+      this.pick(this.active);
+    } else if (event.key === "Escape" && !this.panel.hidden) {
+      event.preventDefault();
+      this.close();
+    }
+  }
+
+  pick(index) {
+    const option = this.options[index];
+    if (!option) return;
+    this.stop();
+    this.picked = option;
+    this.input.value = [option.label, option.detail].filter(Boolean).join(", ").slice(0, 200);
+    this.options = [];
+    setFieldError(this.name, "");
+    this.close();
+    const next = this.afterPick;
+    this.afterPick = null;
+    if (next) next();
+  }
+
+  value() {
+    return { text: this.input.value.trim(), picked: this.picked };
+  }
+}
+
+const boxes = { start: new PlaceBox("start"), destination: new PlaceBox("destination") };
+
+/* A typed place could mean several places, or none. Ask in the form; once
+   every question is answered, the trip is planned straight away. */
+function askWhichPlace(fields) {
+  showState(states.result.childElementCount ? "result" : "empty");
+  setOverlay(routeLayer ? null : "Your route will appear here.");
+  const names = Object.keys(boxes).filter((name) => fields[name]);
+  for (const name of names) setFieldError(name, fields[name].message);
+
+  const askNext = () => {
+    const name = names.shift();
+    if (!name) { planTrip(); return; }
+    const box = boxes[name];
+    box.input.focus();
+    if (!WIDE_SCREEN.matches) box.input.closest(".field").scrollIntoView({ behavior: "smooth", block: "start" });
+    if (fields[name].options.length) {
+      box.open(fields[name].options, fields[name].message); // the list covers the error text
+      box.afterPick = askNext;
+    }
+  };
+  askNext();
+}
+
 /* ---------- The form ---------- */
 
 function setFieldError(name, message) {
@@ -453,6 +621,8 @@ function validate() {
     destination: $("destination").value.trim() ? "" : "Enter where you're going.",
     date: $("date").value ? "" : "Choose a date.",
     time: $("time").value ? "" : "Choose a departure time.",
+    arrive: !$("arrive").value ? "Choose an arrival time."
+      : $("arrive").value <= $("time").value ? "This must be later than when you leave." : "",
   };
   let first = null;
   for (const [name, message] of Object.entries(problems)) {
@@ -470,6 +640,7 @@ function setBusy(busy) {
 
 async function planTrip() {
   if (currentRequest) currentRequest.abort();
+  for (const box of Object.values(boxes)) { box.stop(); box.close(); box.afterPick = null; }
   const request = new AbortController();
   currentRequest = request;
 
@@ -481,10 +652,11 @@ async function planTrip() {
   if (!WIDE_SCREEN.matches) states.loading.scrollIntoView({ behavior: "smooth", block: "start" });
 
   const body = {
-    start: $("start").value.trim(),
-    destination: $("destination").value.trim(),
+    start: boxes.start.value(),
+    destination: boxes.destination.value(),
     date: $("date").value,
     time: $("time").value,
+    arrive_by: $("arrive").value,
   };
 
   let finished = false;
@@ -521,6 +693,7 @@ async function planTrip() {
         }
         if (message.type === "description") showDescription(message);
         if (message.type === "descriptions_error") descriptionsFailed(message.message);
+        if (message.type === "choose") { finished = true; askWhichPlace(message.fields); }
         if (message.type === "error") { finished = true; showError(message.message); }
       }
       if (done) break;
@@ -557,9 +730,10 @@ function sydneyDate(daysFromToday) {
 function setUpForm() {
   $("date").value = sydneyDate(1);
   $("date").min = sydneyDate(-1);
-  for (const name of ["start", "destination", "date", "time"]) {
+  for (const name of ["start", "destination", "date", "time", "arrive"]) {
     $(name).addEventListener("input", () => setFieldError(name, ""));
   }
+  for (const box of Object.values(boxes)) box.input.addEventListener("click", () => box.reopen());
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (validate()) planTrip();
