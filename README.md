@@ -9,9 +9,9 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 ## Status
 
 Stages 1 to 3 are done: places, the driving route, stops along the way, the
-weather, and a website with a map. Stage 4 (RAG) is half done: `guides.py` finds
-matching text in Wikivoyage travel guides. Next: descriptions written from that
-text. The website doesn't use it yet.
+weather, and a website with a map. Stage 4 (RAG) is nearly done: `guides.py` finds
+matching text in Wikivoyage travel guides, and `describe.py` writes short
+descriptions from it. Next: showing them on the website.
 
 ## Setup (Windows, PowerShell)
 
@@ -178,6 +178,35 @@ chunks and 12 questions with known answers:
 | nomic-embed-text:v1.5 | 10/12 | 23 | 324 MB |
 | qwen3-embedding:0.6b | 10/12 | 29 | 1,220 MB |
 
+```powershell
+ollama pull qwen3.5:4b
+python describe.py
+```
+
+Writes a short description of each stop on a trip, based only on guide text.
+Needs Ollama running and both models (the embedding model above and this one,
+about 3.3 GB). For each stop, `describe_stop(stop)`:
+
+1. Finds Wikivoyage text about exactly that stop. The code compares the names
+   (all the words must match) and the locations (within 2 km, or 25 km for
+   national parks), so a similar place nearby is never used by mistake.
+2. If there is none, uses the introduction of the stop's Wikipedia page, with
+   the same checks. If there is no text at all, it returns "No guide
+   information found" without asking the AI model.
+3. Asks `qwen3.5:4b` for 2 or 3 sentences based only on that text (1 or 2 if
+   the text is very short, so it has no reason to make something up).
+4. Checks the answer: numbers, names, dates, and claims or opinions such as
+   "free", "oldest" or "great" must be in the text. If something isn't, it asks
+   once more, and after that shows a short quote from the text instead.
+
+Finished descriptions are saved for 30 days in `descriptions.json` (not uploaded
+to GitHub). A new one takes about 4 to 15 seconds. To use another AI model,
+change `WRITING_MODEL` at the top of `describe.py`.
+
+The checks don't catch everything. A sentence can use only words from the text
+and still get the meaning wrong, and the guides themselves can be wrong or out
+of date. That's why every description comes with its source and a link.
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
@@ -194,13 +223,16 @@ chunks and 12 questions with known answers:
   We follow its [usage policy](https://dev.overpass-api.de/overpass-doc/en/preface/commons.html):
   one combined request per trip, a User-Agent naming this app, waiting and
   retrying when the server is busy, and a local cache.
-- Popularity and descriptions: [Wikipedia](https://en.wikipedia.org/) and
+- Popularity, short descriptions and introductions: [Wikipedia](https://en.wikipedia.org/) and
   [Wikidata](https://www.wikidata.org/), through the free MediaWiki API
-  (page views and short descriptions, 50 pages per request). Wikipedia text is
+  (page views and short descriptions, 50 pages per request; introductions one
+  page at a time). Wikipedia text is by
+  [Wikipedia contributors](https://en.wikipedia.org/wiki/Wikipedia:Copyrights),
   available under the [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/);
   Wikidata is [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
-  a User-Agent with the app's name and its GitHub page as contact, one request
+  a User-Agent with the app's name and its GitHub page as contact (introductions
+  are requested with the app's name only, at least 6 seconds apart), one request
   at a time, waiting when asked to slow down, and a local cache.
 - Travel guides: text from [Wikivoyage](https://en.wikivoyage.org/) by
   [Wikivoyage contributors](https://en.wikivoyage.org/wiki/Wikivoyage:Copyleft),
@@ -210,6 +242,10 @@ chunks and 12 questions with known answers:
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
   one request at a time, at least 6 seconds apart, a User-Agent naming this app,
   waiting when asked to slow down, and a local cache.
+- Descriptions written by `describe.py` are adapted by an AI model from
+  Wikivoyage or Wikipedia text, so they are available under the same
+  [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/). Each
+  one names and links its source page.
 - Map display: [Leaflet](https://leafletjs.com/) (BSD licence), loaded from unpkg,
   with OpenStreetMap map tiles under the
   [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).

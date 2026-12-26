@@ -82,9 +82,11 @@ class GuideError(Exception):
 _last_request_time = 0.0
 
 
-def _ask_wikivoyage(params):
-    """Send one polite request. If the server is busy, wait and try again."""
+def ask_wiki(params, api=WIKIVOYAGE_API):
+    """Send one polite request to Wikivoyage, or to its sister sites Wikipedia
+    and Wikidata. If the server is busy, wait and try again."""
     global _last_request_time
+    site = api.split("/")[2]
     problem = ""
     for attempt in range(MAX_TRIES):
         wait = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time)
@@ -94,7 +96,7 @@ def _ask_wikivoyage(params):
         retry_after = ""
         try:
             response = requests.get(
-                WIKIVOYAGE_API, headers={"User-Agent": USER_AGENT}, timeout=60,
+                api, headers={"User-Agent": USER_AGENT}, timeout=60,
                 params={"action": "query", "format": "json", "formatversion": 2, **params})
         except (requests.ConnectionError, requests.Timeout) as error:
             problem = type(error).__name__
@@ -111,23 +113,23 @@ def _ask_wikivoyage(params):
                     return data
                 problem = error.get("info", "unknown error")
                 if "busy" not in error.get("code", "") and "limit" not in error.get("code", ""):
-                    raise ServiceBusyError(f"Wikivoyage refused the request: {problem}")
+                    raise ServiceBusyError(f"{site} refused the request: {problem}")
         finally:
             _last_request_time = time.monotonic()
 
         if attempt < MAX_TRIES - 1:
             delay = int(retry_after) if retry_after.isdigit() else 10 * 2 ** attempt
-            say(f"  Wikivoyage is busy ({problem}). Waiting {delay} s...")
+            say(f"  {site} is busy ({problem}). Waiting {delay} s...")
             time.sleep(delay)
-    raise ServiceBusyError(f"Wikivoyage is busy or down ({problem}).")
+    raise ServiceBusyError(f"{site} is busy or down ({problem}).")
 
 
 def _ask_for_pages(params):
-    """Like _ask_wikivoyage, but collects answers that come in several parts.
+    """Like ask_wiki, but collects answers that come in several parts.
     Returns {title: page}."""
     pages, more = {}, {}
     while True:
-        data = _ask_wikivoyage({**params, **more})
+        data = ask_wiki({**params, **more})
         for page in data.get("query", {}).get("pages", []):
             pages.setdefault(page["title"], {}).update(page)
         if "continue" not in data:
@@ -479,7 +481,8 @@ def search_guides(question, near=None, limit=3):
           page is searched, including pages saved for other trips.
 
     Returns a list of dicts: title, section, url, name, text, latitude and
-    longitude (None if the chunk has no location of its own), and score.
+    longitude (None if the chunk has no location of its own), page_latitude,
+    page_longitude and score.
     A score near 1 means very alike. There are always results if anything is
     saved nearby, even when nothing really answers the question.
     """
@@ -488,7 +491,8 @@ def search_guides(question, near=None, limit=3):
         page = _load_page(file)
         if page is None:
             continue
-        chunks += page["chunks"]
+        chunks += [{**c, "page_latitude": page["latitude"], "page_longitude": page["longitude"]}
+                   for c in page["chunks"]]
         embeddings.append(np.load(file.with_suffix(".npy")))
         # A chunk without its own location counts as being where its page is.
         places += [(page["latitude"], page["longitude"]) if c["latitude"] is None

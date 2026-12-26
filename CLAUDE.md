@@ -23,8 +23,9 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
    front end with a Leaflet map (static/), no build tools.
 
 4\. RAG: descriptions based on Wikivoyage text. guides.py finds the text
-   (embeddings from embeddinggemma:300m in Ollama); connecting it to the
-   website and the chosen model comes next.
+   (embeddings from embeddinggemma:300m in Ollama) and describe.py writes
+   the descriptions with the chosen model. Connecting them to the website
+   comes next.
 
 5\. AI agents: stop finder, weather checker, schedule builder.
 
@@ -46,6 +47,7 @@ Test trip: Sydney to Canberra.
 
 qwen3.5:4b, running on this PC through Ollama (free, no API key).
 Chosen with compare_models.py; the results are in README.md.
+Set in one place: WRITING_MODEL in describe.py.
 
 
 

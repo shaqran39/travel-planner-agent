@@ -5,3 +5,4 @@ __pycache__/
 wiki_cache.json
 overpass_cache.json
 guides_data/
+descriptions.json
