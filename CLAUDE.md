@@ -22,7 +22,9 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
    plan_trip() and streams progress, and a plain HTML/CSS/JavaScript
    front end with a Leaflet map (static/), no build tools.
 
-4\. RAG: descriptions based on Wikivoyage text
+4\. RAG: descriptions based on Wikivoyage text. guides.py finds the text
+   (embeddings from embeddinggemma:300m in Ollama); connecting it to the
+   website and the chosen model comes next.
 
 5\. AI agents: stop finder, weather checker, schedule builder.
 
@@ -37,6 +39,13 @@ Later: interests, changing the plan by chat, multi-day trips
 with a daily driving limit and overnight towns.
 
 Test trip: Sydney to Canberra.
+
+
+
+\## Chosen AI model
+
+qwen3.5:4b, running on this PC through Ollama (free, no API key).
+Chosen with compare_models.py; the results are in README.md.
 
 
 

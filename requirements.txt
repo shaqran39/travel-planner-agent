@@ -2,3 +2,5 @@ requests
 tzdata
 fastapi
 uvicorn
+numpy
+mwparserfromhell

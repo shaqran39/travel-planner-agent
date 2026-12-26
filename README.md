@@ -9,7 +9,9 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 ## Status
 
 Stages 1 to 3 are done: places, the driving route, stops along the way, the
-weather, and a website with a map. Next: descriptions from Wikivoyage (RAG).
+weather, and a website with a map. Stage 4 (RAG) is half done: `guides.py` finds
+matching text in Wikivoyage travel guides. Next: descriptions written from that
+text. The website doesn't use it yet.
 
 ## Setup (Windows, PowerShell)
 
@@ -141,6 +143,41 @@ On an RTX 3050 Laptop (4 GB graphics memory) with 16 GB RAM, December 2026:
 | qwen3:4b | 942 | 18.0 | 44.2 s | 66% | fail 0/3 | pass |
 | qwen3.5:2b | 1567 | 28.9 | 22.8 s | 65% | fail 0/3 | pass |
 
+```powershell
+ollama pull embeddinggemma:300m
+python guides.py
+```
+
+Finds travel guide text for a trip. Needs [Ollama](https://ollama.com) running;
+the first line downloads the embedding model (about 620 MB) and is only needed
+once. Type a start and a destination, then ask questions such as "somewhere to
+eat in Goulburn". It shows the 3 best matching pieces of text with their links.
+
+1. It finds English Wikivoyage pages about places within 15 km of the route.
+2. It splits them into chunks: one per listing (a museum, a cafe) or a few
+   paragraphs of one section.
+3. `embeddinggemma:300m` turns each chunk into an embedding, a list of numbers
+   that stands for its meaning. A question is turned into numbers in the same
+   way, and the chunks with the most similar numbers win.
+4. Everything is saved in the `guides_data` folder (not uploaded to GitHub) for
+   30 days: a readable `.json` file per page with its chunks, a `.npy` file with
+   their embeddings, and `searches.json` with the pages found near each point.
+
+A new route takes a few minutes; a saved one takes about a second. Other scripts
+use `prepare_guides(points)` and `search_guides(question, near=None, limit=3)`.
+
+The search always returns its best matches, even if nothing really answers the
+question, and guides can be out of date, so check opening hours.
+
+Embedding models compared on the same PC as above, December 2026, with 1,104
+chunks and 12 questions with known answers:
+
+| Model | Right answer first | Chunks/s | Memory |
+|---|---|---|---|
+| **embeddinggemma:300m** (chosen) | 12/12 | 62 | 674 MB |
+| nomic-embed-text:v1.5 | 10/12 | 23 | 324 MB |
+| qwen3-embedding:0.6b | 10/12 | 29 | 1,220 MB |
+
 ## Data sources and credits
 
 - Place search: [Nominatim](https://nominatim.openstreetmap.org/), using
@@ -165,6 +202,14 @@ On an RTX 3050 Laptop (4 GB graphics memory) with 16 GB RAM, December 2026:
   We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
   a User-Agent with the app's name and its GitHub page as contact, one request
   at a time, waiting when asked to slow down, and a local cache.
+- Travel guides: text from [Wikivoyage](https://en.wikivoyage.org/) by
+  [Wikivoyage contributors](https://en.wikivoyage.org/wiki/Wikivoyage:Copyleft),
+  available under the [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/).
+  We split it into short pieces and remove the formatting; every piece keeps a
+  link to its page, where the authors are listed under "View history".
+  We follow the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette):
+  one request at a time, at least 6 seconds apart, a User-Agent naming this app,
+  waiting when asked to slow down, and a local cache.
 - Map display: [Leaflet](https://leafletjs.com/) (BSD licence), loaded from unpkg,
   with OpenStreetMap map tiles under the
   [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
