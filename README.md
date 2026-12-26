@@ -11,7 +11,8 @@ A portfolio project to show AI agents, RAG and agentic RAG.
 Stages 1 to 4 are done: places, the driving route, stops along the way, the
 weather, a website with a map, and RAG: `guides.py` finds matching text in
 Wikivoyage travel guides, `describe.py` writes short descriptions from it, and
-the website shows them. Next: AI agents.
+the website shows them. Stage 5, AI agents, has started: `weather_agent.py`, the
+weather checker, works in the terminal and isn't on the website yet.
 
 ## Setup (Windows, PowerShell)
 
@@ -253,6 +254,38 @@ change `WRITING_MODEL` at the top of `describe.py`.
 The checks don't catch everything. A sentence can use only words from the text
 and still get the meaning wrong, and the guides themselves can be wrong or out
 of date. That's why every description comes with its source and a link.
+
+```powershell
+python weather_agent.py
+python weather_agent.py --storm
+```
+
+The first AI agent: it looks after outdoor stops (or stops not known to be indoor)
+where rain or storms are likely. The first line uses the real forecast for the test
+trip, Sydney to Canberra tomorrow. The second adds pretend storms at two stops,
+labelled as test data, and runs 3 times. Needs Ollama running with both models.
+
+The agent is a loop in plain Python, without an agent framework:
+
+1. The model (`qwen3.5:4b`) reads the problem and the list of tools.
+2. It picks one tool: `find_alternatives` (places from the shortlist within 30 km),
+   `search_guides` (text about exactly one place), `get_weather`, or `decide`.
+3. Our code runs the tool and adds the result to the conversation.
+4. This repeats until it decides, for at most 6 steps per stop.
+
+The code checks every decision: a new place must come from the tool's results, not be
+in the trip already and be indoor, and the new drive must still arrive in time, with
+museums visited between 9:00 and 17:00. If the map doesn't say whether a place is
+indoor, the agent must quote the guide text that shows it, or answer "unsure". A
+failed check goes back to the agent once; then the original stop stays. Every step is
+recorded. If no such stop is likely to be wet, the AI isn't called at all.
+
+Known limits: opening hours are typical ones, so it can suggest a place that has
+closed for good (Camden Museum of Aviation is on the shortlist, but seems to have been
+closed to visitors since 2008). The model is weak at judging unknown places: in 3 test
+runs it never noticed that you go inside the Big Merino, though the guide says so, and
+once swapped it anyway. A quote proves the words are in the guide, not that the
+agent understood them.
 
 ## Data sources and credits
 

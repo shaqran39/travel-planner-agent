@@ -297,8 +297,9 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
     local to the destination. Raises TripProblem if there is no driving route
     or not enough time to drive it. Otherwise returns a dict with "latest" (the
     arrive_by moment), "stops_note" (a message about the stops, or None),
-    "route" (through all the stops), "rows" (one per stop, see plan_times), "arrival", "totals", "weather" (start, each stop, destination; None if unavailable)
-    and "weather_error" (a message, or None).
+    "route" (through all the stops), "rows" (one per stop, see plan_times), "arrival", "totals", "weather" (start, each stop, destination; None if unavailable),
+    "weather_error" (a message, or None) and "shortlist" (other places along the
+    way, see find_stops; weather_agent.py picks its alternatives from it).
     Progress messages go through stops.say().
     """
     say("Getting the driving route...")
@@ -322,7 +323,8 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
             f"after your arrive-by time of {latest:%H:%M}. Leave earlier or arrive later.")
     say(f"Route: {route['distance_km']:.0f} km. Looking for stops...")
 
-    good = find_stops(route["points"])["good"]
+    found = find_stops(route["points"])
+    good = found["good"]
     stops = choose_stops(good, start, end, departure, minutes - SAFETY_MINUTES)
     if stops:  # the real drive, through every stop
         say("Working out the drive through the stops...")
@@ -359,7 +361,7 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
 
     return {"latest": latest, "stops_note": stops_note, "route": route, "rows": rows,
             "arrival": arrival, "totals": totals, "weather": weather,
-            "weather_error": weather_error}
+            "weather_error": weather_error, "shortlist": found["shortlist"]}
 
 
 class TripProblem(Exception):

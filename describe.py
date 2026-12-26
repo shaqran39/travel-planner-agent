@@ -187,6 +187,20 @@ def _from_wikipedia(stop):
             "text": _shorten(text, MAX_SOURCE_WORDS)}
 
 
+_found_texts = {}  # stop -> its text
+
+
+def find_guide_text(stop):
+    """The text about exactly this stop from Wikivoyage, or else Wikipedia: a
+    dict with source, url and text, or None. Used by weather_agent.py."""
+    # Remember it while the program runs: searching again would load the
+    # embedding model, which can push the bigger model off the graphics card.
+    if _key(stop) not in _found_texts:
+        prepare_guides([(stop["latitude"], stop["longitude"])])
+        _found_texts[_key(stop)] = _from_wikivoyage(stop)[0] or _from_wikipedia(stop)
+    return _found_texts[_key(stop)]
+
+
 # ---------- Step 3: ask the model ----------
 
 INSTRUCTIONS = (
