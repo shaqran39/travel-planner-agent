@@ -30,6 +30,9 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
 5\. AI agents: stop finder, weather checker, schedule builder.
 
 &#x20;  They swap rainy outdoor stops for indoor ones.
+   The weather checker (weather_agent.py) is done and on the website: it suggests
+   swap, keep or skip, and only the visitor changes the trip. Storm test:
+   open the site with ?test-weather=storm.
 
 6\. Put it online
 

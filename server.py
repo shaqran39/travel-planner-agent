@@ -6,43 +6,59 @@ Then open http://localhost:8000 in a browser.
 It serves the website (the files in static/) and one API:
   POST /api/suggest  with JSON {"text", "near"}: places that match the text
   POST /api/plan     with JSON {"start", "destination", "date", "time", "arrive_by"}
+                     and maybe "test_weather" ("storm" or "rain", for demos)
+  POST /api/change   with JSON {"trip_id", "suggestion"}: use a suggested change
 The plan is streamed as one JSON message per line ("NDJSON"):
   {"type": "progress", "step": "...", "message": "..."}   (many, while working)
   {"type": "result", "trip": {...}}                       (once, when it's planned)
   {"type": "error", "message": "..."}                     (instead, if it fails)
   {"type": "choose", "fields": {...}}                     (instead, if a typed place
                                                            could mean several places)
-After the result, the stops' descriptions follow as soon as each one is ready:
+After the result, if rain or storms are likely at a stop that may be outdoors, the
+weather agent (weather_agent.py) looks at those stops:
+  {"type": "checking"}
+  {"type": "suggestion", "suggestion": {...}}             (one per stop)
+  {"type": "check_error", "message": "..."}               (if the agent can't work)
+  {"type": "checked"}
+A suggestion never changes the trip. Only /api/change does, when the visitor asks
+for it. It answers with the same kinds of messages, or with
+  {"type": "change_error", "message": "..."}              (the trip stays as it was)
+The stops' descriptions follow as soon as each one is ready (saved ones first):
   {"type": "description", "stop": 1, "found": true, "text": "...", ...}
   {"type": "descriptions_error", "message": "..."}        (if they can't be written)
 
 The planning itself happens in trip.py and the writing in describe.py; this
 file only passes messages along and turns them into JSON for the browser. What
-people type is used for the search or plan and then forgotten: it isn't logged
-or saved by this server. That's also why /api/suggest is a POST: the server
+people type isn't logged or saved in a file. A planned trip stays in memory for
+at most 3 hours, so that suggestions can be used, and is then forgotten. That's also why /api/suggest is a POST: the server
 prints the address of every request, and a GET would have the text in it.
 """
 
 import asyncio
 import json
+import secrets
 import threading
 import traceback
 from datetime import date, time
 from pathlib import Path
+from time import monotonic
+from typing import Literal
 
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import places
-from describe import describe_stops
+from describe import describe_stops, saved_description
 from guides import GuideError
 from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
 from trip import MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, clock_text, plan_day
-from weather import WeatherServiceError, describe, rain_likely, weather_kind
+from weather import WeatherServiceError, describe, get_weather, rain_likely, weather_kind
+from weather_agent import (Cancelled, _forecasts, apply_change, explain_steps,
+                           find_change_problems, look_after_stop, needs_check, pretend_weather)
 
 STATIC = Path(__file__).parent / "static"
 MAP_LINE_TOLERANCE_KM = 0.02  # route line for the map: within 20 m of the real road
@@ -53,8 +69,8 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 # One trip is planned at a time. The free services we use ask for light use,
 # and our cache files aren't made for two writers at once.
 planning_lock = threading.Lock()
-# Descriptions have their own lock: the AI also handles one trip at a time, but
-# someone else's trip can be planned in the meantime.
+# The weather agent and the descriptions share their own lock: the AI also handles
+# one trip at a time, but someone else's trip can be planned in the meantime.
 writing_lock = threading.Lock()
 
 
@@ -82,11 +98,69 @@ class TripRequest(BaseModel):
     date: date
     time: time
     arrive_by: time
+    test_weather: Literal["storm", "rain"] | None = None  # pretend weather, for demos
+
+
+class ChangeRequest(BaseModel):
+    trip_id: str = Field(max_length=40)
+    suggestion: int = Field(ge=0)
 
 
 class SuggestRequest(BaseModel):
     text: str = Field(max_length=200)
     near: Point | None = None  # the other end of the trip, if it's known
+
+
+# ---------- Trips in memory ----------
+
+MAX_TRIPS = 100
+KEEP_TRIP_SECONDS = 3 * 3600
+
+
+class Trip:
+    """A planned trip and the agent's suggestions for it."""
+
+    def __init__(self, plan, test_weather=None):
+        self.id = secrets.token_urlsafe(16)  # can't be guessed by others
+        self.plan = plan
+        self.test_weather = test_weather
+        self.forecast = get_weather
+        self.records = []        # everything the agent did; a suggestion's id is its place here
+        self.outdated = set()    # ids of suggestions that no longer fit the trip
+        self.used = set()        # ids of suggestions the visitor used
+        self.changes = []        # the changes made, in words
+        self.lock = threading.Lock()  # one change at a time
+        self.last_used = monotonic()
+
+    def stops(self):
+        return [row["stop"] for row in self.plan["rows"]]
+
+    def current(self):
+        """The suggestions that still count: (id, record) pairs."""
+        return [(i, r) for i, r in enumerate(self.records) if i not in self.outdated]
+
+
+_trips = {}
+_trips_lock = threading.Lock()
+
+
+def _remember(trip):
+    with _trips_lock:
+        now = monotonic()
+        for old in [t for t in _trips.values() if now - t.last_used > KEEP_TRIP_SECONDS]:
+            del _trips[old.id]
+        while len(_trips) >= MAX_TRIPS:
+            del _trips[min(_trips.values(), key=lambda t: t.last_used).id]
+        _trips[trip.id] = trip
+
+
+def _recall(trip_id):
+    with _trips_lock:
+        trip = _trips.get(trip_id)
+        if trip is None or monotonic() - trip.last_used > KEEP_TRIP_SECONDS:
+            return None
+        trip.last_used = monotonic()
+        return trip
 
 
 # ---------- Turning a plan into JSON ----------
@@ -96,7 +170,8 @@ def _weather_json(weather):
         return {"available": False, "summary": "No weather available.", "kind": "unknown",
                 "wet": None}
     data = {"available": weather["available"], "summary": describe(weather),
-            "kind": weather_kind(weather), "wet": rain_likely(weather)}
+            "kind": weather_kind(weather), "wet": rain_likely(weather),
+            "test": bool(weather.get("test_data"))}
     if weather["available"]:
         data.update({key: weather[key] for key in
                      ("temperature_c", "rain_chance_percent", "wind_kmh", "description")})
@@ -117,8 +192,29 @@ def _place_json(place, moment, weather, home):
     }
 
 
-def trip_json(plan):
+def _suggestion_json(trip, number, record):
+    """One suggestion of the weather agent, with its steps in plain English."""
+    names = [stop["name"] for stop in trip.stops()]
+    place = record["new_place"]
+    return {
+        "id": number,
+        "stop": names.index(record["stop"]) + 1 if record["stop"] in names else None,
+        "stop_name": record["stop"],
+        "setting": record["setting"],
+        "decision": record["decision"],
+        "used": number in trip.used,
+        "problem": record["problem"],
+        "test": record["test_data"],
+        "reason": record["reason"],
+        "new_place": place and {"name": place["name"], "about": place["description"],
+                                "setting": place["setting"]},
+        "steps": explain_steps(record),
+    }
+
+
+def trip_json(trip):
     """Everything the browser needs to show the trip."""
+    plan = trip.plan
     departure, route, totals = plan["departure"], plan["route"], plan["totals"]
     home = departure.tzname()
     w_start, *w_stops, w_end = plan["weather"]
@@ -146,6 +242,10 @@ def trip_json(plan):
         })
 
     return {
+        "id": trip.id,
+        "test_weather": trip.test_weather,
+        "changes": trip.changes,
+        "suggestions": [_suggestion_json(trip, i, record) for i, record in trip.current()],
         "date_text": f"{departure:%A} {departure.day} {departure:%B %Y}",
         "timezone": home,
         "arrive_by": f"{plan['latest']:%H:%M}",
@@ -190,21 +290,13 @@ def _description_json(number, result):
             "licence": result["licence"]}
 
 
-def _send_descriptions(stops, send, visitor_left):
-    """Send each stop's description when it's ready. The trip is already on
-    the visitor's screen, so problems here never become a trip error."""
-    progress_reporter.set(lambda message: None)  # the page shows its own status
+def _send_descriptions(stops, send, cancelled):
+    """Send each stop's description when it's ready. stops: (number, stop) pairs."""
     try:
-        while not writing_lock.acquire(timeout=1):
-            if visitor_left.is_set():
+        for position, result in describe_stops([stop for _, stop in stops]):
+            send(_description_json(stops[position][0], result))
+            if cancelled():  # don't keep the AI busy for nobody
                 return
-        try:
-            for position, result in describe_stops(stops):
-                send(_description_json(position + 1, result))
-                if visitor_left.is_set():  # don't keep the AI busy for nobody
-                    return
-        finally:
-            writing_lock.release()
     except GuideError as error:
         send({"type": "descriptions_error", "message": str(error)})
     except (ServiceBusyError, requests.RequestException):
@@ -214,6 +306,129 @@ def _send_descriptions(stops, send, visitor_left):
         traceback.print_exc()
         send({"type": "descriptions_error",
               "message": "Something went wrong while writing them."})
+
+
+# ---------- The weather agent ----------
+
+def _stops_to_check(trip):
+    """Positions of stops with bad weather that have no suggestion yet. A stop the
+    visitor swapped in was checked before it was suggested."""
+    done = {name for _, r in trip.current() for name in (r["stop"], r["new_stop"])}
+    return [p for p in needs_check(trip.plan) if trip.stops()[p]["name"] not in done]
+
+
+def _check_stops(trip, plan, positions, send, cancelled):
+    """Ask the agent about these stops, and send each suggestion when it's ready."""
+    try:
+        for position in positions:
+            taken = [r["new_stop"] for _, r in trip.current() if r["new_stop"]]
+            record = look_after_stop(plan, position, plan["weather"][position + 1],
+                                     trip.forecast, taken, cancelled)
+            with trip.lock:
+                if cancelled():  # the trip was changed in the meantime
+                    return
+                trip.records.append(record)
+                message = _suggestion_json(trip, len(trip.records) - 1, record)
+            send({"type": "suggestion", "suggestion": message})
+    except Cancelled:
+        return
+    except GuideError as error:
+        send({"type": "check_error", "message": str(error)})
+    except (RouteServiceError, ServiceBusyError, WeatherServiceError, requests.RequestException):
+        send({"type": "check_error", "message": "One of the free online services isn't answering."})
+    except Exception:
+        traceback.print_exc()
+        send({"type": "check_error", "message": "Something went wrong while checking."})
+    send({"type": "checked"})
+
+
+def _after_the_trip(trip, plan, send, visitor_left):
+    """Everything that follows once the trip is on the visitor's screen: saved
+    descriptions, the weather agent (only for bad weather), and new descriptions.
+    Problems here never become a trip error."""
+    progress_reporter.set(lambda message: None)  # the page shows its own status
+
+    def cancelled():
+        return visitor_left.is_set() or trip.plan is not plan
+
+    waiting = []
+    for number, row in enumerate(plan["rows"], 1):
+        saved = saved_description(row["stop"])
+        if saved:
+            send(_description_json(number, saved))
+        else:
+            waiting.append((number, row["stop"]))
+    positions = _stops_to_check(trip)
+    if positions:
+        send({"type": "checking"})
+    elif not waiting:
+        return
+    while not writing_lock.acquire(timeout=1):
+        if cancelled():
+            return
+    try:
+        if positions:
+            _check_stops(trip, plan, positions, send, cancelled)
+        if waiting and not cancelled():
+            _send_descriptions(waiting, send, cancelled)
+    finally:
+        writing_lock.release()
+
+
+def _use_test_weather(trip):
+    """Put pretend weather at every stop that isn't indoors, for demos."""
+    outside = [stop for stop in trip.stops() if stop["setting"] != "indoor"]
+    trip.forecast = pretend_weather(outside, trip.test_weather)
+    if trip.plan["weather_error"] is None:
+        trip.plan = {**trip.plan, "weather": _forecasts(trip.plan, trip.forecast)}
+
+
+def _change_in_background(trip, number, send, visitor_left):
+    """Use one suggestion: change the trip, then carry on as after planning."""
+    progress_reporter.set(lambda message: None)
+    try:
+        with trip.lock:
+            record = dict(trip.current()).get(number)
+            if record is None or number in trip.used or record["decision"] == "keep":
+                send({"type": "change_error",
+                      "message": "This suggestion can't be used any more. Your trip hasn't changed."})
+                return
+            plan, problems, warnings = apply_change(trip.plan, record, trip.forecast)
+            if plan is None:
+                send({"type": "change_error", "message":
+                      f"This change doesn't fit any more: {'; '.join(problems)}. Your trip hasn't changed."})
+                return
+            # Other suggestions were made for the old times. Forget the ones that
+            # don't fit now; those stops are checked again if they still need it.
+            outdated = set()
+            weather = {row["stop"]["name"]: rain_likely(w)
+                       for row, w in zip(plan["rows"], plan["weather"][1:])}
+            for i, other in trip.current():
+                if i == number or i in trip.used:
+                    continue
+                if (weather.get(other["stop"]) != other["problem"] or other["decision"] == "swap"
+                        and find_change_problems(plan, other)[0] is None):
+                    outdated.add(i)
+            trip.plan = plan
+            trip.used.add(number)
+            trip.outdated |= outdated
+            text = (f"Swapped {record['stop']} for {record['new_stop']}." if record["new_stop"]
+                    else f"Skipped {record['stop']}.")
+            if warnings:
+                text += f" You're earlier now: {'; '.join(warnings)}. Leaving later may help."
+            trip.changes = trip.changes + [text]
+            message = {"type": "result", "trip": trip_json(trip)}
+        send(message)
+        _after_the_trip(trip, plan, send, visitor_left)
+    except (RouteServiceError, WeatherServiceError, requests.RequestException):
+        send({"type": "change_error", "message": "A free online service we need isn't answering. "
+                                                 "Your trip hasn't changed. Please try again."})
+    except Exception:
+        traceback.print_exc()
+        send({"type": "change_error",
+              "message": "Something went wrong on our side. Your trip hasn't changed."})
+    finally:
+        send(None)  # the end
 
 
 def _find_places(request):
@@ -257,10 +472,14 @@ def _plan_in_background(request, send, visitor_left):
         try:
             plan = plan_day(found["start"], found["destination"], request.date,
                             request.time, request.arrive_by)
-            send({"type": "result", "trip": trip_json(plan)})
+            trip = Trip(plan, request.test_weather)
+            if trip.test_weather:
+                _use_test_weather(trip)
+            _remember(trip)
+            send({"type": "result", "trip": trip_json(trip)})
         finally:
             planning_lock.release()
-        _send_descriptions([row["stop"] for row in plan["rows"]], send, visitor_left)
+        _after_the_trip(trip, trip.plan, send, visitor_left)
     except TripProblem as problem:
         send({"type": "error", "message": str(problem)})
     except (RouteServiceError, ServiceBusyError, WeatherServiceError,
@@ -299,17 +518,17 @@ def suggest(request: SuggestRequest):
     return {"available": True, "options": options, "note": note}
 
 
-@app.post("/api/plan")
-async def plan(request: TripRequest):
+def _stream(work, *arguments):
+    """Run work(*arguments, send, visitor_left) in its own thread, and stream
+    every message it sends as one line of JSON."""
     loop = asyncio.get_running_loop()
     messages = asyncio.Queue()
     visitor_left = threading.Event()
 
-    def send(message):  # called from the planning thread
+    def send(message):  # called from the working thread
         loop.call_soon_threadsafe(messages.put_nowait, message)
 
-    threading.Thread(target=_plan_in_background, args=(request, send, visitor_left),
-                     daemon=True).start()
+    threading.Thread(target=work, args=(*arguments, send, visitor_left), daemon=True).start()
 
     async def stream():
         try:
@@ -320,3 +539,16 @@ async def plan(request: TripRequest):
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/plan")
+async def plan(request: TripRequest):
+    return _stream(_plan_in_background, request)
+
+
+@app.post("/api/change")
+async def change(request: ChangeRequest):
+    trip = _recall(request.trip_id)
+    if trip is None:
+        raise HTTPException(404, "This trip isn't in memory any more.")
+    return _stream(_change_in_background, trip, request.suggestion)

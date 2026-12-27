@@ -669,6 +669,48 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
 }
 .rain-warning .icon { width: 18px; height: 18px; margin-top: 1px; }
 
+/* A suggestion from the weather agent, under its stop */
+.suggestion {
+  margin-top: 10px;
+  padding: 12px;
+  display: grid;
+  gap: 6px;
+  background: var(--green-soft);
+  border: 1px solid var(--green-line);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.suggestion__title { font-weight: 700; color: var(--green-dark); }
+.suggestion__buttons { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 8px; }
+.suggestion--kept { display: block; background: var(--surface-muted); border-color: var(--border); color: var(--text-muted); }
+.suggestion--kept .popup__link { margin-top: 0; padding-block: 8px; }
+.button--small { width: auto; flex: 1 1 auto; min-height: 44px; padding: 8px 14px; }
+.button:disabled { opacity: 0.6; cursor: default; }
+
+/* Pretend weather for demos: hard to miss, so nobody thinks it's real */
+.test-tag, .map-test {
+  background: var(--text);
+  color: #fff;
+  font-weight: 700;
+  font-size: var(--fs-xs);
+  border-radius: var(--radius);
+}
+.test-tag { padding: 1px 8px; white-space: nowrap; }
+.map-test { position: absolute; left: 12px; bottom: 24px; z-index: 900; padding: 6px 10px; }
+.map-test[hidden], .notice[hidden], .how[hidden] { display: none; }
+.test-notice {
+  margin-top: 14px;
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--text);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  color: #fff;
+}
+.test-notice a { color: #fff; font-weight: 600; }
+
 .tl-meta {
   margin-top: 4px;
   display: flex;
@@ -696,6 +738,14 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
   cursor: pointer;
 }
 .how p + p { margin-top: 8px; }
+.how + .how { margin-top: -20px; }
+#decisions[open] { padding-bottom: 28px; }
+.decisions__stop { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: var(--fs-sm); color: var(--text); }
+.decisions__steps { margin-top: 6px; padding-left: 20px; list-style: decimal; display: grid; gap: 6px; overflow-wrap: anywhere; }
+.decisions__steps .is-rejected { color: var(--ochre-text); }
+.notice:focus { outline: none; }
+.notice .spinner { margin-top: 3px; }
+.notice li + li { margin-top: 6px; }
 
 /* ---------- Credits ---------- */
 

@@ -8,6 +8,11 @@
    3. We draw the trip as a timeline and on the Leaflet map.
    4. After the trip, one more message arrives for each stop's description.
       Until then that stop shows "Writing description".
+   5. If rain or storms are likely, suggestions from the weather agent arrive
+      too. Nothing changes until you press "Use this change": then POST
+      /api/change answers with the changed trip, and we draw it again.
+
+   Pretend weather for demos: open the page with ?test-weather=storm (or rain).
 
    Everything that comes from outside (place names, descriptions, addresses)
    is put on the page with textContent, never as HTML. */
@@ -34,6 +39,12 @@ let routeLayer = null;      // everything drawn for the current trip
 let tripBounds = null;
 let markers = new Map();    // stop number -> Leaflet marker
 let currentRequest = null;  // so a new search can cancel the old one
+let currentTrip = null;     // the trip on the page
+let kept = new Set();       // ids of suggestions answered with "Keep my stop"
+
+/* "storm", "rain" or null: pretend weather, only if the address asks for it. */
+const TEST_WEATHER = ["storm", "rain"].find(
+  (kind) => new URLSearchParams(location.search).get("test-weather") === kind) || null;
 
 /* ---------- Small helpers for building the page safely ---------- */
 
@@ -236,6 +247,7 @@ function weatherBlock(weather) {
       el("span", {}, weather.reason ? `(${weather.reason})` : ""));
   }
   return el("div", { class: "weather" },
+    weather.test ? el("span", { class: "test-tag" }, "Test weather") : null,
     el("span", { class: "weather__main" }, weatherIcon(weather.kind),
       `${weather.temperature_c}°C, ${weather.description}`),
     el("span", { class: "weather__extra" }, icon("droplet"),
@@ -247,7 +259,7 @@ function weatherBlock(weather) {
 function rainWarning(weather) {
   if (weather.wet === "storm") {
     return el("p", { class: "rain-warning" }, icon("storm"),
-      "Storms likely here. Consider an indoor stop or a shorter visit.");
+      "Thunderstorms likely here. Stay indoors, and don't stay out in the open.");
   }
   if (weather.wet === "rain") {
     return el("p", { class: "rain-warning" }, icon("rain"),
@@ -259,6 +271,7 @@ function rainWarning(weather) {
 function settingTag(setting) {
   if (setting === "indoor") return el("span", { class: "tag" }, icon("indoor"), "Indoor");
   if (setting === "outdoor") return el("span", { class: "tag" }, icon("outdoor"), "Outdoor");
+  if (setting === "both") return el("span", { class: "tag" }, icon("indoor"), "Indoor and outdoor");
   return el("span", { class: "tag" }, icon("unknown"), "Indoor or outdoor not known");
 }
 
@@ -357,12 +370,157 @@ function stopItem(stop) {
         el("span", { class: "tag" }, icon("clock"), `Stay ${stop.stay_minutes} min, leave ${stop.leave}`)),
       weatherBlock(stop.weather),
       rainWarning(stop.weather),
+      el("div", { "data-suggestion": stop.number }),
       el("div", { class: "tl-meta" },
         el("span", {}, `${stop.distance_from_road_km} km off the main road`),
         link)));
 }
 
+/* ---------- Suggestions from the weather agent ---------- */
+
+const testNotice = (kind) => el("p", { class: "test-notice" }, icon("alert"),
+  el("span", {}, el("strong", {}, "Test weather. "),
+    `The ${kind === "storm" ? "thunderstorms" : "rain"} marked “Test weather” ${kind === "storm" ? "are" : "is"} made up for a demo. This is not a real forecast. `,
+    el("a", { href: location.pathname }, "Turn off")));
+
+const SUGGESTION_TITLES = { swap: "swap this stop", keep: "keep this stop", skip: "skip this stop" };
+
+function suggestionButton(text, primary, action) {
+  const button = el("button", { class: `button button--small ${primary ? "button--primary" : "button--secondary"}`, type: "button" }, text);
+  button.addEventListener("click", action);
+  return button;
+}
+
+/* Draw one suggestion under its stop. */
+function showSuggestion(suggestion) {
+  const place = states.result.querySelector(`[data-suggestion="${Number(suggestion.stop)}"]`);
+  if (!place || suggestion.used) return;
+  if (suggestion.setting !== "unsure") { // the agent may have found out what the map didn't say
+    const tags = place.closest(".tl-body").querySelector(".tags");
+    tags.firstElementChild.replaceWith(settingTag(suggestion.setting));
+  }
+
+  if (kept.has(suggestion.id)) {
+    place.replaceChildren(el("p", { class: "suggestion suggestion--kept" }, "You kept this stop. ",
+      suggestionLink("Show the suggestion again", () => {
+        kept.delete(suggestion.id);
+        showSuggestion(suggestion);
+        place.querySelector("button")?.focus();
+      })));
+    return;
+  }
+
+  const card = el("div", { class: "suggestion", role: "group", "aria-label": `Suggestion for ${suggestion.stop_name}` },
+    el("p", { class: "suggestion__title" }, `Suggestion: ${SUGGESTION_TITLES[suggestion.decision]}`));
+  if (suggestion.new_place) {
+    const { name, about, setting } = suggestion.new_place;
+    card.append(el("p", { class: "suggestion__place" }, "Go to ", el("strong", {}, name), " instead",
+      ` (${[about, setting === "both" ? "partly indoor" : "indoor"].filter(Boolean).join(", ")})`));
+  }
+  card.append(el("p", {}, suggestion.reason));
+  if (suggestion.decision !== "keep") {
+    const problem = el("p", { class: "field__error", role: "alert", hidden: true });
+    const use = suggestionButton("Use this change", true, () => useChange(suggestion, use, problem));
+    card.append(
+      el("div", { class: "suggestion__buttons" }, use,
+        suggestionButton("Keep my stop", false, () => {
+          kept.add(suggestion.id);
+          showSuggestion(suggestion);
+          place.querySelector("button").focus();
+        })),
+      problem);
+  }
+  place.replaceChildren(card);
+}
+
+function suggestionLink(text, action) {
+  const button = el("button", { class: "popup__link", type: "button" }, text);
+  button.addEventListener("click", action);
+  return button;
+}
+
+/* "How the AI decided": every step for every stop the agent looked at. */
+function showDecisions(suggestions) {
+  const section = $("decisions");
+  if (!section) return;
+  section.hidden = !suggestions.length;
+  section.querySelector(".decisions").replaceChildren(...suggestions.map((s) => el("section", {},
+    el("h3", { class: "decisions__stop" }, s.stop_name,
+      s.test ? el("span", { class: "test-tag" }, "Test weather") : null),
+    el("ol", { class: "decisions__steps" }, s.steps.map((step) =>
+      el("li", { class: step.rejected ? "is-rejected" : null }, step.text))))));
+}
+
+function setChecking(checking) {
+  const status = $("checking");
+  if (status) status.hidden = !checking;
+}
+
+function checkFailed(reason) {
+  setChecking(false);
+  $("checking")?.after(el("p", { class: "notice", role: "status" }, icon("info"),
+    el("span", {}, el("strong", {}, "Some weather suggestions are missing. "), reason,
+      " Your trip still works. If a thunderstorm is likely at an outdoor stop, consider skipping it.")));
+}
+
+/* "Use this change": the server changes the trip and sends it back. Until it
+   does, everything on the page stays as it is. */
+async function useChange(suggestion, button, problem) {
+  const buttons = document.querySelectorAll(".suggestion .button");
+  for (const b of buttons) b.disabled = true;
+  button.textContent = "Changing your trip…";
+  problem.hidden = true;
+  const before = currentRequest;
+  const request = new AbortController();
+  let changed = false;
+  const failed = (message) => {
+    problem.textContent = message;
+    problem.hidden = false;
+  };
+  const trip = currentTrip;
+  try {
+    const response = await fetch("/api/change", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trip_id: trip.id, suggestion: suggestion.id }),
+      signal: request.signal,
+    });
+    if (!response.ok) {
+      failed(response.status === 404
+        ? "The planner no longer remembers this trip. Plan it again to make changes."
+        : "The planner isn't answering right now. Your trip hasn't changed.");
+      return;
+    }
+    await readMessages(response, (message) => {
+      if (message.type === "change_error") failed(message.message);
+      if (message.type === "result") {
+        if (currentTrip !== trip) { request.abort(); return; } // another trip was planned
+        before?.abort(); // the rest of the old answer is about the old trip
+        currentRequest = request;
+        changed = true;
+        renderTrip(message.trip);
+        const changes = $("changes");
+        changes.focus({ preventScroll: true });
+        changes.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else if (changed) followUp(message);
+    });
+    if (changed) followUpEnded("The planner stopped before they were finished.");
+    else if (problem.hidden) failed("The planner stopped. Your trip hasn't changed. Please try again.");
+  } catch {
+    if (request.signal.aborted) return;
+    if (changed) followUpEnded("The connection to the planner was lost.");
+    else failed("We couldn't reach the planner. Your trip hasn't changed.");
+  } finally {
+    if (currentRequest === request) currentRequest = null;
+    if (!changed) {
+      for (const b of buttons) b.disabled = false;
+      button.textContent = "Use this change";
+    }
+  }
+}
+
 function renderTrip(trip) {
+  currentTrip = trip;
   const result = states.result;
   result.replaceChildren();
 
@@ -385,12 +543,22 @@ function renderTrip(trip) {
         placeRow("From", trip.start), placeRow("To", trip.end),
         el("p", { class: "places__hint" }, "Not the right place? Add the suburb or state and plan again."))));
 
+  if (trip.test_weather) result.append(testNotice(trip.test_weather));
+  $("map-test").hidden = !trip.test_weather;
+  if (trip.changes.length) {
+    result.append(el("div", { class: "notice", id: "changes", tabindex: "-1" }, icon("check"),
+      el("div", {}, el("strong", {}, "Your changes"),
+        el("ul", {}, trip.changes.map((change) => el("li", {}, change))))));
+  }
   if (trip.note) result.append(el("p", { class: "notice" }, icon("info"), trip.note));
   if (trip.weather_error) {
     result.append(el("p", { class: "notice" }, icon("info"),
       "The weather service didn't answer, so the plan is shown without weather."));
   }
   if (trip.stops_note) result.append(el("p", { class: "notice" }, icon("info"), trip.stops_note));
+
+  result.append(el("p", { class: "notice", id: "checking", role: "status", hidden: true },
+    el("span", { class: "spinner", "aria-hidden": "true" }), "Checking the weather at your stops…"));
 
   const timeline = el("ol", { class: "timeline", "aria-label": "Itinerary" });
   timeline.append(placeItem("start", trip.start));
@@ -400,6 +568,12 @@ function renderTrip(trip) {
   timeline.append(legRow(trip.last_drive_minutes, 0), placeItem("end", trip.end));
   result.append(timeline);
 
+  result.append(el("details", { class: "how", id: "decisions", hidden: true },
+    el("summary", {}, "How the AI decided"),
+    el("p", {}, "An AI model running on the planner's own computer looked at the stops with bad weather. It can " +
+      "only suggest. Our code checks every suggestion, and only you change the trip."),
+    el("div", { class: "decisions" })));
+
   result.append(el("details", { class: "how" },
     el("summary", {}, "How the times are worked out"),
     el("p", {}, "The driving times are for the real route through every stop, without traffic or breaks. " +
@@ -408,9 +582,32 @@ function renderTrip(trip) {
       `${trip.stop_minutes} min at stops = ${duration(trip.trip_minutes)}. ` +
       `${trip.start.time.split(" ")[0]} + ${duration(trip.trip_minutes)} = ${trip.end.time.split(" ")[0]}.`)));
 
+  for (const suggestion of trip.suggestions) showSuggestion(suggestion);
+  showDecisions(trip.suggestions);
+
   showState("result");
   setOverlay(null);
   drawTrip(trip);
+}
+
+/* The messages that follow a trip: suggestions and descriptions. */
+function followUp(message) {
+  if (message.type === "checking") setChecking(true);
+  if (message.type === "checked") setChecking(false);
+  if (message.type === "check_error") checkFailed(message.message);
+  if (message.type === "suggestion") {
+    currentTrip.suggestions.push(message.suggestion);
+    showSuggestion(message.suggestion);
+    showDecisions(currentTrip.suggestions);
+  }
+  if (message.type === "description") showDescription(message);
+  if (message.type === "descriptions_error") descriptionsFailed(message.message);
+}
+
+/* No more messages will come. Tidy up whatever was still waiting. */
+function followUpEnded(reason) {
+  if ($("checking") && !$("checking").hidden) checkFailed(reason);
+  descriptionsFailed(reason);
 }
 
 /* ---------- Progress ---------- */
@@ -638,6 +835,21 @@ function setBusy(busy) {
   planButton.querySelector(".button__label").textContent = busy ? "Planning…" : "Plan my trip";
 }
 
+/* Read an answer line by line as it arrives, and handle each message. */
+async function readMessages(response, handle) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+    if (done) break;
+  }
+}
+
 async function planTrip() {
   if (currentRequest) currentRequest.abort();
   for (const box of Object.values(boxes)) { box.stop(); box.close(); box.afterPick = null; }
@@ -657,6 +869,7 @@ async function planTrip() {
     date: $("date").value,
     time: $("time").value,
     arrive_by: $("arrive").value,
+    test_weather: TEST_WEATHER,
   };
 
   let finished = false;
@@ -673,37 +886,23 @@ async function planTrip() {
         : "The planner isn't answering right now. Please try again in a moment.");
     }
 
-    // Read the answer line by line as it arrives.
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const message = JSON.parse(line);
-        if (message.type === "progress") showProgress(message.step, message.message);
-        if (message.type === "result") {
-          finished = true;
-          renderTrip(message.trip);
-          setBusy(false); // the trip is ready; only the descriptions still follow
-        }
-        if (message.type === "description") showDescription(message);
-        if (message.type === "descriptions_error") descriptionsFailed(message.message);
-        if (message.type === "choose") { finished = true; askWhichPlace(message.fields); }
-        if (message.type === "error") { finished = true; showError(message.message); }
-      }
-      if (done) break;
-    }
+    await readMessages(response, (message) => {
+      if (message.type === "progress") showProgress(message.step, message.message);
+      else if (message.type === "result") {
+        finished = true;
+        kept = new Set();
+        renderTrip(message.trip);
+        setBusy(false); // the trip is ready; suggestions and descriptions still follow
+      } else if (message.type === "choose") { finished = true; askWhichPlace(message.fields); }
+      else if (message.type === "error") { finished = true; showError(message.message); }
+      else if (finished) followUp(message);
+    });
     if (!finished) throw new Error("The connection to the planner was lost. Please try again.");
-    descriptionsFailed("The planner stopped before they were finished.");
+    followUpEnded("The planner stopped before they were finished.");
   } catch (error) {
     if (request.signal.aborted) return; // a newer search replaced this one
     if (finished) { // the trip is on the page already, so keep it
-      descriptionsFailed("The connection to the planner was lost.");
+      followUpEnded("The connection to the planner was lost.");
       return;
     }
     showError(error instanceof TypeError
@@ -744,6 +943,7 @@ function setUpForm() {
   });
 }
 
+if (TEST_WEATHER) form.before(testNotice(TEST_WEATHER));
 setUpForm();
 setUpMap();
 showState("empty");

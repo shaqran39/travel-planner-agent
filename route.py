@@ -5,6 +5,7 @@ the route. Demo server usage policy:
 https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server
 """
 
+import threading
 import time
 
 import requests
@@ -16,6 +17,7 @@ OSRM_URL = "https://router.project-osrm.org"
 # The OSRM demo server allows at most 1 request per second.
 MIN_SECONDS_BETWEEN_REQUESTS = 1.0
 _last_request_time = 0.0
+_one_at_a_time = threading.Lock()  # the website can ask from several threads
 
 
 class RouteServiceError(Exception):
@@ -27,23 +29,24 @@ def _ask_osrm(service, places, params):
     Returns the answer, or None if the places aren't connected by road."""
     global _last_request_time
 
-    wait = MIN_SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time)
-    if wait > 0:
-        time.sleep(wait)
-
     # OSRM wants longitude first, then latitude.
     coordinates = ";".join(f"{lon},{lat}" for lat, lon in places)
-    try:
-        response = requests.get(
-            f"{OSRM_URL}/{service}/v1/driving/{coordinates}",
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=20,
-        )
-    except requests.RequestException as error:
-        raise RouteServiceError(f"Could not reach the route server ({error}).") from error
-    finally:
-        _last_request_time = time.monotonic()
+    with _one_at_a_time:
+        wait = MIN_SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_request_time)
+        if wait > 0:
+            time.sleep(wait)
+
+        try:
+            response = requests.get(
+                f"{OSRM_URL}/{service}/v1/driving/{coordinates}",
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=20,
+            )
+        except requests.RequestException as error:
+            raise RouteServiceError(f"Could not reach the route server ({error}).") from error
+        finally:
+            _last_request_time = time.monotonic()
 
     # OSRM answers 400 with code "NoRoute" when the places aren't connected by road.
     try:

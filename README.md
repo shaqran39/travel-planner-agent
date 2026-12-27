@@ -12,7 +12,7 @@ Stages 1 to 4 are done: places, the driving route, stops along the way, the
 weather, a website with a map, and RAG: `guides.py` finds matching text in
 Wikivoyage travel guides, `describe.py` writes short descriptions from it, and
 the website shows them. Stage 5, AI agents, has started: `weather_agent.py`, the
-weather checker, works in the terminal and isn't on the website yet.
+weather checker, suggests what to do about stops with bad weather, on the website too.
 
 ## Setup (Windows, PowerShell)
 
@@ -66,6 +66,25 @@ route can take a few minutes; routes planned before are much quicker). Then:
   each the first time and at once when they're saved. Stops around which no
   guides are saved yet take longer.
 
+If rain or storms are likely at a stop that may be outdoors, "Checking the weather at
+your stops" appears and the weather agent looks at those stops. Each one then gets a
+suggestion: swap it for an indoor place, keep it, or skip it, with a reason. The trip only
+changes if you press **Use this change**; the times, map, weather and descriptions are then
+updated. **Keep my stop** leaves it alone. "How the AI decided", under the timeline, shows
+every step, including what our code rejected. On a dry day the agent isn't called.
+
+### Storm test, for demos
+
+Real storms are rare, so you can pretend. It's off unless the address asks for it:
+
+- <http://localhost:8000/?test-weather=storm> puts a thunderstorm at every stop that isn't
+  marked indoor on the map
+- <http://localhost:8000/?test-weather=rain> does the same with ordinary rain
+
+Then plan a trip as usual (Sydney Town Hall to Parliament House, Canberra shows a swap, a
+keep and a skip). Black "Test weather" labels on the page, the map and every pretend forecast
+show that it isn't real. Press **Turn off**, or open the normal address, to stop.
+
 Selecting a stop in the timeline highlights it on the map, and the other way
 round. On a wide screen the form and timeline are on the left and the map
 stays in view on the right; on tablets and phones it's one column.
@@ -84,16 +103,22 @@ stays in view on the right; on tablets and phones it's one column.
    result, the same answer stays open for the descriptions: one
    `{"type": "description", "stop": 1, ...}` as soon as each is ready, or
    `{"type": "descriptions_error", ...}` if they can't be written.
+   Between the result and the new descriptions, the weather agent may send
+   `{"type": "checking"}`, one `{"type": "suggestion", ...}` per stop and `{"type": "checked"}`
+   (or `{"type": "check_error", ...}`; the trip still works).
+   **Use this change** sends `POST /api/change` with the trip's id and the suggestion's
+   number. The server checks the change again, and answers with the changed trip.
 4. `static/app.js` reads each line as it arrives, updates the progress steps,
    draws the timeline and the map, and then fills in each description.
 
 Only one trip is planned at a time; a second visitor waits for the first.
-Descriptions are also written for one trip at a time, but don't hold up someone
+The agent and the descriptions also handle one trip at a time, but don't hold up someone
 else's plan. If a visitor leaves, the writing stops after the current stop.
 
 Suggestions come from `POST /api/suggest`, which asks Photon. What people type is
 sent to Photon (or Nominatim, if Photon is down) to find the place, but this
-server doesn't log or save it.
+server doesn't log it or save it in a file. A planned trip stays in the server's memory for at
+most 3 hours, so suggestions can be used, and is gone when the server stops.
 
 ## Try the parts in the terminal
 
@@ -284,16 +309,29 @@ The agent is a loop in plain Python, without an agent framework:
 
 The code checks every decision: a new place must come from the tool's results, not be
 in the trip already, have an indoor part and not be closed, and the real drive through
-it must still arrive in time, with museums visited between 9:00 and 17:00. A failed
-check goes back to the agent once; then the original stop stays. Every step is
-recorded. If no such stop is likely to be wet, the AI isn't called at all.
+it must still arrive in time, with museums visited between 9:00 and 17:00. The reason must
+mention the rain or storm, and not say what you must do. A failed check goes back to the agent once; then our code decides.
+Every step is recorded. If no such stop is likely to be wet, the AI isn't called at all.
+
+Thunderstorms follow fixed rules in the code, not the model's judgement:
+
+- A stop without a known indoor part can't be kept. The code looks for replacements itself,
+  and if none fits, it suggests skipping the stop without asking the model.
+- If the model can't choose a valid replacement, the code takes the most popular one that fits.
+- Advice for a stop that is kept (it has an indoor part) is written by the code: stay inside.
+- A reason that makes a storm sound harmless is rejected.
+
+In the terminal, every suggestion is used straight away. On the website, you decide.
 
 Known limits: opening hours are typical ones (9:00 to 17:00), so a good museum can be
 left out over a few minutes, and a closed place is only noticed if one of the sources
 says so in words the rules know. The model's choices still vary between runs. It can pick
-a little-known museum, and when nothing fits it keeps an outdoor stop even in a
-thunderstorm, without suggesting to skip it. A quote proves the words are in the guide,
+a little-known museum, and its reasons can be clumsy or slightly wrong. It's slow: about 10 to
+50 seconds per stop on the PC above. Skipping a stop makes you earlier, so a later museum may
+not be open yet; the page warns about that but doesn't move your departure. The forecast is for
+one hour at each stop, not an official storm warning. A quote proves the words are in the guide,
 not that the model understood them.
+
 ## Data sources and credits
 
 - Suggestions and place search on the website: [Photon](https://photon.komoot.io/) by
