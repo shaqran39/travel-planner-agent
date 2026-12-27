@@ -11,9 +11,10 @@ we give it tools (ordinary Python functions). For each wet stop:
 The model only suggests. Our code checks every decision and its reason. If a
 check fails, the model hears why and gets one more try; after that our code decides.
 
-Thunderstorms have a stricter rule, in code and not up to the model: a stop without
-a known indoor part can't be kept. If no other place fits, the suggestion is to
-skip it. The advice for staying at a stop in a storm is also written by our code.
+Thunderstorms have fixed rules, in code and not up to the model. A stop with a known
+indoor part that is open for the visit is kept, with the advice to stay inside. Any
+other stop can't be kept: the model may choose a replacement, and if no other place
+fits, the suggestion is to skip it.
 
 Before that loop, a stop whose setting isn't on the map is judged once by
 indoor.py: indoor, outdoor, both or unsure, with a quote from its guide text.
@@ -82,8 +83,6 @@ Rules:
 conversation. It must mention the rain or the storm.
 - In a thunderstorm it is never fine to be outside. Never suggest that it is."""
 
-# Added to the rule in a storm, if the stop has an indoor part. check_decision enforces it.
-STAIRS_RULE = " Stairs or climbing are not a reason to swap it."
 # Only the rule for this stop goes in the instructions. With all of them, the model
 # sometimes said "we don't know" about a stop that is outdoors on the map.
 OUTDOOR_RULE = ("The stop is outdoors. That is certain. Swap it if there is a suitable place. "
@@ -93,6 +92,7 @@ INDOOR_RULE = ("Visitors can stay dry inside the stop. That is a good reason to 
                "that is clearly better: better known, with guide text that shows why.")
 SETTING_RULES = {
     "outdoor": OUTDOOR_RULE, "indoor": INDOOR_RULE, "both": INDOOR_RULE,
+    "closed": "The stop is closed when the traveller would be there, so there is no shelter.",
     "unsure": ("We don't know whether the stop has an indoor part. Swap it if there is a suitable "
                "place, and say that we don't know. Don't call it outdoor."),
 }
@@ -166,8 +166,10 @@ class StopHelper:
         self.alternatives = {}  # name -> place, filled by find_alternatives
         self.judgements = {}    # name -> answer of indoor.py, for unknown settings
         self.setting = self.setting_of(self.stop)
+        # Can visitors stay inside for the whole visit?
+        self.shelter = self.setting in HAS_INDOOR and is_open(
+            self.stop, self.row["arrive_at"], self.row["arrive_at"] + STAY)
         self.has_looked = False  # has it used find_alternatives yet?
-        self.stairs = False     # did it want to swap because of stairs?
         self.used = set()       # tool calls already made
 
     def run(self, name, arguments):
@@ -351,21 +353,15 @@ def check_decision(helper, answer):
     if decision not in ("swap", "keep"):
         return ["the decision must be swap or keep"], None
     if decision == "keep":
+        if helper.problem == "storm" and not helper.shelter:
+            return ["a thunderstorm is likely and there is no known shelter at the stop, so it "
+                    "can't be kept"], None
         if helper.setting not in HAS_INDOOR:
-            if helper.problem == "storm":
-                return ["a thunderstorm is likely and the stop has no known indoor part, so it "
-                        "can't be kept"], None
             # Without an indoor part, "there is nothing better" needs a look first.
             if not helper.has_looked:
                 return ["the agent didn't look for alternatives before keeping the stop"], None
         return [], None
 
-    if helper.problem == "storm" and helper.setting in HAS_INDOOR:
-        # Once stairs were the reason, another try can't hide that behind new words.
-        helper.stairs = helper.stairs or bool(SAYS_STAIRS.search(str(answer.get("reason") or "")))
-        if helper.stairs:
-            return ["stairs are not a good enough reason to swap a stop with an indoor part, "
-                    "so keep it"], None
     name = answer.get("new_place") or ""
     new_stop = next((p for p in helper.alternatives.values() if _same_text(p["name"], name)), None)
     if new_stop is None:
@@ -377,13 +373,13 @@ def check_decision(helper, answer):
 def check_swap(helper, new_stop):
     """What is wrong with putting this place in the trip instead of the stop?"""
     problems = []
-    if helper.setting == "indoor":
+    if helper.setting == "indoor" and helper.shelter:
         problems.append("the stop is indoor, so there is no need to swap it")
     if any(row["stop"]["name"] == new_stop["name"] for row in helper.plan["rows"]):
         problems.append(f"{new_stop['name']} is already in the trip")
     if helper.setting_of(new_stop) not in HAS_INDOOR:
         problems.append(f"{new_stop['name']} is not known to have an indoor part")
-    if helper.setting in HAS_INDOOR and find_guide_text(new_stop) is None:
+    if helper.shelter and find_guide_text(new_stop) is None:
         problems.append(f"the stop has a real indoor part and nothing is known about "
                         f"{new_stop['name']}, so that isn't clearly better")
     if closed_in_guides([new_stop]):
@@ -404,7 +400,6 @@ DENIES = re.compile(r"\b(no|not|without|little|isn't|won't|unlikely)\b[^,.;]{0,2
 PLAYS_DOWN = re.compile(r"\b(fine|safe|safely|ok|okay|enjoy\w*|pleasant\w*|mild|despite|although|"
                         r"though|anyway|still|brave|face|worth|harmless|manageable)\b", re.I)
 
-SAYS_STAIRS = re.compile(r"\b(stairs?|stairway|staircases?|steps|climb\w*)\b", re.I)
 # It's a suggestion: the traveller decides.
 ORDERS = re.compile(r"\b(must|have to|has to|need to)\b", re.I)
 # Not allowed when we do know whether the stop is indoor or outdoor.
@@ -441,7 +436,7 @@ def write_reason(helper, decision, new_stop=None):
     name, at = helper.stop["name"], f"{helper.row['arrive_at']:%H:%M}"
     weather = "A thunderstorm" if helper.problem == "storm" else "Rain"
     inside = helper.setting in HAS_INDOOR
-    no_shelter = ("it's outdoors" if helper.setting == "outdoor"
+    no_shelter = ("it's closed then" if inside else "it's outdoors" if helper.setting == "outdoor"
                   else "we don't know of an indoor part")
     if decision == "swap":
         return f"{weather} is likely at {name} around {at}, and {new_stop['name']} has an indoor part."
@@ -494,9 +489,12 @@ def look_after_stop(plan, position, weather, forecast=get_weather, taken=(),
         setting = "both (it has a real indoor part)"
     if judgement and judgement["inside_quote"]:
         setting += f'. Its travel guide says: "{judgement["inside_quote"]}"'
-    rule = SETTING_RULES[helper.setting]
-    if helper.problem == "storm" and helper.setting in HAS_INDOOR:
-        rule += STAIRS_RULE
+    # Safety first: in a storm our code decides whether the stop can be kept.
+    if helper.problem == "storm" and helper.shelter:
+        return finish("keep", decided_by="code")
+    must_leave = helper.problem == "storm"
+    rule = SETTING_RULES["closed" if must_leave and helper.setting in HAS_INDOOR
+                         else helper.setting]
     messages = [
         {"role": "system", "content": INSTRUCTIONS.format(setting_rule=rule)},
         {"role": "user", "content":
@@ -505,9 +503,8 @@ def look_after_stop(plan, position, weather, forecast=get_weather, taken=(),
             f"Forecast then: {describe(weather)}"},
     ]
 
-    # Safety first: with a storm and no known indoor part, our code looks for
-    # other places before the model gets a say. None? Then it's skipped.
-    must_leave = helper.problem == "storm" and helper.setting not in HAS_INDOOR
+    # In a storm without shelter, our code looks for other places before the model
+    # gets a say. None? Then it's skipped.
     decide_tool = MUST_SWAP_TOOL if must_leave else DECIDE_TOOL
     if must_leave:
         looked = helper.run("find_alternatives", {})
@@ -737,12 +734,14 @@ def explain_steps(record):
               "skip": f"skip {stop}"}[record["decision"]]
     if record["decision"] == "skip":
         add(f"Final suggestion: {ending}. This is a fixed safety rule in our code, not the AI's choice.")
+    elif record["problem"] == "storm" and record["decision"] == "keep":
+        add("This stop has an indoor part and should be open for your visit.")
+        add(f"Final suggestion: {ending}, and stay inside. This is a fixed safety rule in our code, "
+            "not the AI's choice.")
     elif record["decided_by"] == "code":
         add(f"The AI found no answer that passed the checks, so our code decided: {ending}.")
     else:
         add(f"Final suggestion: {ending}.")
-        if record["problem"] == "storm" and record["decision"] == "keep":
-            add("Our code wrote the advice to stay inside, as it always does for thunderstorms.")
     return lines
 
 

@@ -57,7 +57,7 @@ from pydantic import BaseModel, Field
 import places
 from describe import describe_stops, saved_description
 from guides import GuideError
-from opening import hours_text
+from opening import hours_text, is_open
 from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
 from trip import MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, clock_text, plan_day
@@ -514,6 +514,11 @@ def _change_in_background(trip, number, later, send, visitor_left):
                     continue
                 if weather.get(other["stop"]) != other["problem"]:
                     outdated.add(i)
+                elif other["decision"] == "keep" and other["problem"] == "storm":
+                    # "Stay inside" only helps if it's still open at the new time.
+                    row = next(r for r in plan["rows"] if r["stop"]["name"] == other["stop"])
+                    if not is_open(row["stop"], row["arrive_at"], row["leave_at"]):
+                        outdated.add(i)
             left_at = trip.plan["departure"]
             trip.remember_state()
             trip.plan, trip.previews = plan, {}  # _update_previews fills them again

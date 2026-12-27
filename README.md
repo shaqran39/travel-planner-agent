@@ -323,13 +323,12 @@ Every step is recorded. If no such stop is likely to be wet, the AI isn't called
 
 Thunderstorms follow fixed rules in the code, not the model's judgement:
 
-- A stop without a known indoor part can't be kept. The code looks for replacements itself,
+- A stop with a known indoor part that is open for the whole visit is kept, with the advice
+  to stay inside. The model isn't asked.
+- Any other stop can't be kept. The code looks for replacements itself,
   and if none fits, it suggests skipping the stop without asking the model.
 - If the model can't choose a valid replacement, the code takes the most popular one that fits.
-- Advice for a stop that is kept (it has an indoor part) is written by the code: stay inside.
 - A reason that makes a storm sound harmless is rejected.
-- Stairs aren't a good enough reason to swap a stop with a known indoor part. The code
-  rejects that, and then the stop is kept.
 
 In any weather, a reason that sounds unsure is rejected if we know the stop is outdoors.
 
