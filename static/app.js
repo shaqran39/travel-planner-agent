@@ -9,8 +9,9 @@
    4. After the trip, one more message arrives for each stop's description.
       Until then that stop shows "Writing description".
    5. If rain or storms are likely, suggestions from the weather agent arrive
-      too. Nothing changes until you press "Use this change": then POST
-      /api/change answers with the changed trip, and we draw it again.
+      too, with the new times you'd get. Nothing changes until you press "Use
+      this change": then POST /api/change answers with the changed trip, and we
+      draw it again. "Undo" (POST /api/undo) brings back the trip from before.
 
    Pretend weather for demos: open the page with ?test-weather=storm (or rain).
 
@@ -391,6 +392,47 @@ function suggestionButton(text, primary, action) {
   return button;
 }
 
+/* The new times a change would give: "11:58 → 12:03" for every time that moves. */
+function newTimes(option) {
+  if (!option.times.length) return el("p", {}, "No other times change.");
+  return el("ul", { class: "new-times" }, option.times.map((time) => el("li", {},
+    el("span", {}, time.name),
+    el("span", { class: "new-times__clock" },
+      time.before ? [el("span", { class: "visually-hidden" }, "from "), time.before,
+        el("span", { "aria-hidden": "true" }, " → "), el("span", { class: "visually-hidden" }, " to ")] : "new, ",
+      el("strong", {}, time.after)))));
+}
+
+/* What a swap or skip changes, before you agree. If you'd be too early for a
+   stop, you can choose a later departure. Calls choose(later) when you do. */
+function previewBlock(suggestion, choose) {
+  const { now, later, arrive_by: arriveBy } = suggestion.preview;
+  const times = el("div", { "aria-live": "polite" });
+  const show = (isLater) => {
+    const option = isLater ? later : now;
+    times.replaceChildren(...option.early.map((stop) => el("p", { class: "rain-warning" }, icon("clock"),
+      `Too early: you'd reach ${stop.name} at ${stop.arrive}, and it probably opens around 9:00.`)),
+    newTimes(option));
+    choose(isLater);
+  };
+  const block = el("div", { class: "preview" }, el("p", { class: "preview__title" }, "What changes"));
+  if (later) {
+    const radio = (isLater, text) => {
+      const input = el("input", { type: "radio", name: `leave-${suggestion.id}`, checked: !isLater });
+      input.addEventListener("change", () => show(isLater));
+      return el("label", {}, input, text);
+    };
+    block.append(el("fieldset", { class: "leave-options" }, el("legend", {}, "When do you want to leave?"),
+      radio(false, `${now.leave}, as planned`), radio(true, `${later.leave}, so you're not too early`)));
+  }
+  block.append(times);
+  if (now.early.length && !later) {
+    block.append(el("p", {}, `Leaving later doesn't solve this: you'd arrive after ${arriveBy}, or another stop would be closed by then.`));
+  }
+  show(false);
+  return block;
+}
+
 /* Draw one suggestion under its stop. */
 function showSuggestion(suggestion) {
   const place = states.result.querySelector(`[data-suggestion="${Number(suggestion.stop)}"]`);
@@ -420,7 +462,13 @@ function showSuggestion(suggestion) {
   card.append(el("p", {}, suggestion.reason));
   if (suggestion.decision !== "keep") {
     const problem = el("p", { class: "field__error", role: "alert", hidden: true });
-    const use = suggestionButton("Use this change", true, () => useChange(suggestion, use, problem));
+    let later = false;
+    card.append(suggestion.preview
+      ? previewBlock(suggestion, (choice) => { later = choice; })
+      : el("p", { class: "story__status", "data-waiting": "" }, el("span", { class: "spinner", "aria-hidden": "true" }), "Working out the new times…"));
+    const use = suggestionButton("Use this change", true, () =>
+      changeTrip("/api/change", { suggestion: suggestion.id, later }, use, problem));
+    use.disabled = !suggestion.preview; // first see what changes, then agree
     card.append(
       el("div", { class: "suggestion__buttons" }, use,
         suggestionButton("Keep my stop", false, () => {
@@ -456,17 +504,27 @@ function setChecking(checking) {
   if (status) status.hidden = !checking;
 }
 
+/* No new times will come for these cards. */
+function newTimesFailed() {
+  for (const waiting of states.result.querySelectorAll("[data-waiting]")) {
+    waiting.replaceWith(el("p", {}, "We couldn't work out the new times, so this change can't be used right now."));
+  }
+}
+
 function checkFailed(reason) {
   setChecking(false);
+  newTimesFailed();
   $("checking")?.after(el("p", { class: "notice", role: "status" }, icon("info"),
     el("span", {}, el("strong", {}, "Some weather suggestions are missing. "), reason,
       " Your trip still works. If a thunderstorm is likely at an outdoor stop, consider skipping it.")));
 }
 
-/* "Use this change": the server changes the trip and sends it back. Until it
-   does, everything on the page stays as it is. */
-async function useChange(suggestion, button, problem) {
-  const buttons = document.querySelectorAll(".suggestion .button");
+/* "Use this change" or "Undo": the server changes the trip and sends it back.
+   Until it does, everything on the page stays as it is. */
+async function changeTrip(address, details, button, problem) {
+  const buttons = [...document.querySelectorAll(".suggestion .button, .suggestion input, #undo")]
+    .filter((b) => !b.disabled);
+  const label = button.textContent;
   for (const b of buttons) b.disabled = true;
   button.textContent = "Changing your trip…";
   problem.hidden = true;
@@ -479,10 +537,10 @@ async function useChange(suggestion, button, problem) {
   };
   const trip = currentTrip;
   try {
-    const response = await fetch("/api/change", {
+    const response = await fetch(address, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trip_id: trip.id, suggestion: suggestion.id }),
+      body: JSON.stringify({ trip_id: trip.id, ...details }),
       signal: request.signal,
     });
     if (!response.ok) {
@@ -498,7 +556,7 @@ async function useChange(suggestion, button, problem) {
         before?.abort(); // the rest of the old answer is about the old trip
         currentRequest = request;
         changed = true;
-        renderTrip(message.trip);
+        renderTrip(message.trip, address === "/api/undo");
         const changes = $("changes");
         changes.focus({ preventScroll: true });
         changes.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -514,12 +572,28 @@ async function useChange(suggestion, button, problem) {
     if (currentRequest === request) currentRequest = null;
     if (!changed) {
       for (const b of buttons) b.disabled = false;
-      button.textContent = "Use this change";
+      button.textContent = label;
     }
   }
 }
 
-function renderTrip(trip) {
+/* "Your changes", with the Undo button. Also says when a change was undone. */
+function changesNotice(trip, undone) {
+  if (!trip.changes.length && !undone) return null;
+  const content = el("div", {});
+  if (undone) content.append(el("p", {}, el("strong", {}, "Undone. "), "Your trip is as it was before that change."));
+  if (trip.changes.length) {
+    const problem = el("p", { class: "field__error", role: "alert", hidden: true });
+    const undo = el("button", { class: "button button--secondary button--small", id: "undo", type: "button" },
+      trip.changes.length > 1 ? "Undo last change" : "Undo");
+    undo.addEventListener("click", () => changeTrip("/api/undo", { changes: trip.changes.length }, undo, problem));
+    content.append(el("strong", {}, "Your changes"),
+      el("ul", {}, trip.changes.map((change) => el("li", {}, change))), undo, problem);
+  }
+  return el("div", { class: "notice", id: "changes", tabindex: "-1" }, icon("check"), content);
+}
+
+function renderTrip(trip, undone = false) {
   currentTrip = trip;
   const result = states.result;
   result.replaceChildren();
@@ -545,11 +619,8 @@ function renderTrip(trip) {
 
   if (trip.test_weather) result.append(testNotice(trip.test_weather));
   $("map-test").hidden = !trip.test_weather;
-  if (trip.changes.length) {
-    result.append(el("div", { class: "notice", id: "changes", tabindex: "-1" }, icon("check"),
-      el("div", {}, el("strong", {}, "Your changes"),
-        el("ul", {}, trip.changes.map((change) => el("li", {}, change))))));
-  }
+  const changes = changesNotice(trip, undone);
+  if (changes) result.append(changes);
   if (trip.note) result.append(el("p", { class: "notice" }, icon("info"), trip.note));
   if (trip.weather_error) {
     result.append(el("p", { class: "notice" }, icon("info"),
@@ -596,8 +667,16 @@ function followUp(message) {
   if (message.type === "checked") setChecking(false);
   if (message.type === "check_error") checkFailed(message.message);
   if (message.type === "suggestion") {
-    currentTrip.suggestions.push(message.suggestion);
+    const known = currentTrip.suggestions.findIndex((s) => s.id === message.suggestion.id);
+    if (known < 0) currentTrip.suggestions.push(message.suggestion);
+    else currentTrip.suggestions[known] = message.suggestion;
     showSuggestion(message.suggestion);
+    showDecisions(currentTrip.suggestions);
+  }
+  if (message.type === "withdrawn") {
+    const gone = currentTrip.suggestions.find((s) => s.id === message.id);
+    currentTrip.suggestions = currentTrip.suggestions.filter((s) => s !== gone);
+    states.result.querySelector(`[data-suggestion="${Number(gone?.stop)}"]`)?.replaceChildren();
     showDecisions(currentTrip.suggestions);
   }
   if (message.type === "description") showDescription(message);
@@ -607,6 +686,7 @@ function followUp(message) {
 /* No more messages will come. Tidy up whatever was still waiting. */
 function followUpEnded(reason) {
   if ($("checking") && !$("checking").hidden) checkFailed(reason);
+  newTimesFailed();
   descriptionsFailed(reason);
 }
 

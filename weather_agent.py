@@ -74,16 +74,23 @@ are probably open. If the list is empty, keep the stop.
 - decide gives your final decision.
 
 Rules:
-- If the stop's setting is "outdoor", swap it if there is a suitable place. Keep it if \
-there isn't.
-- If the stop's setting is "indoor" or "both", visitors can stay dry inside. That is a good \
-reason to keep it, even if there are alternatives. Say what visitors can do inside. Only \
-swap it for a place that is clearly better: better known, with guide text that shows why.
-- If the stop's setting is "unsure", we don't know whether it has an indoor part. Swap it \
-if there is a suitable place, and say that we don't know. Don't call it outdoor.
+- {setting_rule}
 - Give the reason in one plain sentence for the traveller, using only facts from this \
 conversation. It must mention the rain or the storm.
 - In a thunderstorm it is never fine to be outside. Never suggest that it is."""
+
+# Only the rule for this stop goes in the instructions. With all of them, the model
+# sometimes said "we don't know" about a stop that is outdoors on the map.
+OUTDOOR_RULE = ("The stop is outdoors. That is certain. Swap it if there is a suitable place. "
+                "Keep it if there isn't.")
+INDOOR_RULE = ("Visitors can stay dry inside the stop. That is a good reason to keep it, even if "
+               "there are alternatives. Say what visitors can do inside. Only swap it for a place "
+               "that is clearly better: better known, with guide text that shows why.")
+SETTING_RULES = {
+    "outdoor": OUTDOOR_RULE, "indoor": INDOOR_RULE, "both": INDOOR_RULE,
+    "unsure": ("We don't know whether the stop has an indoor part. Swap it if there is a suitable "
+               "place, and say that we don't know. Don't call it outdoor."),
+}
 
 
 def _tool(name, description, required, **fields):
@@ -389,11 +396,16 @@ PLAYS_DOWN = re.compile(r"\b(fine|safe|safely|ok|okay|enjoy\w*|pleasant\w*|mild|
 
 # It's a suggestion: the traveller decides.
 ORDERS = re.compile(r"\b(must|have to|has to|need to)\b", re.I)
+# Not allowed when we do know whether the stop is indoor or outdoor.
+SAYS_UNKNOWN = re.compile(r"\b(unsure|unknown|unclear|uncertain|whether|(not|n't|n’t|cannot) (\w+ )?"
+                          r"(know|known|sure|clear|certain|say|tell)|no information|"
+                          r"(may|might|could) (not )?(have|be)|possibly|perhaps)\b"
+                          r"|n['’]t (\w+ )?(know|sure|clear|certain|say|tell)\b", re.I)
 
 
-def check_reason(reason, problem):
+def check_reason(reason, problem, setting="unsure"):
     """The first sentence of the model's reason that may be shown, and what is
-    wrong if there is none: (sentence or None, problems)."""
+    wrong if there is none: (sentence or None, problems). setting is the stop's."""
     problems = []
     for sentence in _sentences(" ".join(str(reason or "").split())):
         wrong = []
@@ -403,6 +415,8 @@ def check_reason(reason, problem):
             wrong.append(f"the reason sounds as if there is no {problem}")
         if problem == "storm" and PLAYS_DOWN.search(sentence):
             wrong.append("the reason makes a thunderstorm sound harmless")
+        if setting != "unsure" and SAYS_UNKNOWN.search(sentence):
+            wrong.append(f"the reason sounds unsure, but we know the stop's setting ({setting})")
         if ORDERS.search(sentence):
             wrong.append("the reason tells the traveller what they must do, but it's their choice")
         if not wrong:
@@ -470,7 +484,8 @@ def look_after_stop(plan, position, weather, forecast=get_weather, taken=(),
     if judgement and judgement["inside_quote"]:
         setting += f'. Its travel guide says: "{judgement["inside_quote"]}"'
     messages = [
-        {"role": "system", "content": INSTRUCTIONS},
+        {"role": "system", "content": INSTRUCTIONS.format(
+            setting_rule=SETTING_RULES[helper.setting])},
         {"role": "user", "content":
             f"Stop: {stop['name']}\nAbout: {stop['description']} ({stop['kind']})\n"
             f"Setting: {setting}\nWikipedia views per month: {stop['page_views']}\nArrival: {arrive_at:%H:%M}\n"
@@ -527,7 +542,8 @@ def look_after_stop(plan, position, weather, forecast=get_weather, taken=(),
             problems, new_stop = check_decision(helper, arguments)
             reason = None
             if not problems and not (helper.problem == "storm" and not new_stop):
-                reason, problems = check_reason(arguments.get("reason"), helper.problem)
+                reason, problems = check_reason(arguments.get("reason"), helper.problem,
+                                                helper.setting)
                 # The decision itself is fine: the second time, only the reason is replaced.
                 if problems and decisions == MAX_DECISIONS:
                     step["result"] = {"accepted": True, "problems": [], "reason_problems": problems}
@@ -588,11 +604,41 @@ def apply_change(plan, record, forecast=get_weather):
     """Make a suggested swap or skip. Returns (new plan, problems, warnings),
     with new times, route and weather; the plan is None if it doesn't fit."""
     new_plan, problems, warnings = find_change_problems(plan, record)
-    if new_plan:
-        # The old note was about the time left over, which is different now.
-        new_plan = {**new_plan, "weather": _forecasts(new_plan, forecast),
-                    "weather_error": None, "stops_note": None}
-    return new_plan, problems, warnings
+    return new_plan and add_weather(new_plan, forecast), problems, warnings
+
+
+def add_weather(new_plan, forecast):
+    """A changed plan with the weather for its new times."""
+    # The old note was about the time left over, which is different now.
+    return {**new_plan, "weather": _forecasts(new_plan, forecast),
+            "weather_error": None, "stops_note": None}
+
+
+# ---------- Too early for a stop ----------
+
+def early_stops(plan):
+    """The rows of stops you'd reach before they probably open."""
+    return [row for row in plan["rows"] if row["stop"]["kind"] in CLOSES_AT_NIGHT
+            and row["arrive_at"].hour * 60 + row["arrive_at"].minute < VISITING_HOURS[0]]
+
+
+def leave_later(plan):
+    """The same plan with a later departure, so that no stop is reached before it
+    opens. None if that doesn't work, because you'd arrive after your arrive-by
+    time or another stop would be closed by then."""
+    needed = max(VISITING_HOURS[0] - row["arrive_at"].hour * 60 - row["arrive_at"].minute
+                 for row in early_stops(plan))
+    rounded = needed + -(plan["departure"].minute + needed) % 5  # leave at 8:25, not 8:23
+    for minutes in (rounded, needed):
+        later = timedelta(minutes=minutes)
+        rows = [{**row, "arrive_at": row["arrive_at"] + later, "leave_at": row["leave_at"] + later}
+                for row in plan["rows"]]
+        arrival = plan["arrival"] + later
+        if not _time_problems([(row["stop"], row["arrive_at"]) for row in rows], arrival,
+                              plan["latest"]):
+            return {**plan, "departure": plan["departure"] + later, "rows": rows,
+                    "arrival": arrival}
+    return None
 
 
 def check_weather(plan, forecast=get_weather):

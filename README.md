@@ -70,7 +70,10 @@ If rain or storms are likely at a stop that may be outdoors, "Checking the weath
 your stops" appears and the weather agent looks at those stops. Each one then gets a
 suggestion: swap it for an indoor place, keep it, or skip it, with a reason. The trip only
 changes if you press **Use this change**; the times, map, weather and descriptions are then
-updated. **Keep my stop** leaves it alone. "How the AI decided", under the timeline, shows
+updated. Before that, the card shows every arrival time that would change. If you'd reach a
+museum, gallery, zoo or attraction before 9:00 (typical, not its real opening hours), it warns
+you, and offers a later departure if you'd still arrive by your chosen time. **Undo** brings
+back the trip from before the last change. **Keep my stop** leaves it alone. "How the AI decided", under the timeline, shows
 every step, including what our code rejected. On a dry day the agent isn't called.
 
 ### Storm test, for demos
@@ -81,8 +84,8 @@ Real storms are rare, so you can pretend. It's off unless the address asks for i
   marked indoor on the map
 - <http://localhost:8000/?test-weather=rain> does the same with ordinary rain
 
-Then plan a trip as usual (Sydney Town Hall to Parliament House, Canberra shows a swap, a
-keep and a skip). Black "Test weather" labels on the page, the map and every pretend forecast
+Then plan a trip as usual (Sydney Town Hall to Parliament House, Canberra shows swaps and skips,
+and sometimes a keep). Black "Test weather" labels on the page, the map and every pretend forecast
 show that it isn't real. Press **Turn off**, or open the normal address, to stop.
 
 Selecting a stop in the timeline highlights it on the map, and the other way
@@ -107,7 +110,7 @@ stays in view on the right; on tablets and phones it's one column.
    `{"type": "checking"}`, one `{"type": "suggestion", ...}` per stop and `{"type": "checked"}`
    (or `{"type": "check_error", ...}`; the trip still works).
    **Use this change** sends `POST /api/change` with the trip's id and the suggestion's
-   number. The server checks the change again, and answers with the changed trip.
+   number, and **Undo** sends `POST /api/undo`. Both answer with the changed trip.
 4. `static/app.js` reads each line as it arrives, updates the progress steps,
    draws the timeline and the map, and then fills in each description.
 
@@ -321,14 +324,16 @@ Thunderstorms follow fixed rules in the code, not the model's judgement:
 - Advice for a stop that is kept (it has an indoor part) is written by the code: stay inside.
 - A reason that makes a storm sound harmless is rejected.
 
+In any weather, a reason that sounds unsure is rejected if we know the stop is outdoors.
+
 In the terminal, every suggestion is used straight away. On the website, you decide.
 
 Known limits: opening hours are typical ones (9:00 to 17:00), so a good museum can be
 left out over a few minutes, and a closed place is only noticed if one of the sources
 says so in words the rules know. The model's choices still vary between runs. It can pick
 a little-known museum, and its reasons can be clumsy or slightly wrong. It's slow: about 10 to
-50 seconds per stop on the PC above. Skipping a stop makes you earlier, so a later museum may
-not be open yet; the page warns about that but doesn't move your departure. The forecast is for
+50 seconds per stop on the PC above. The new times on a card come without the new weather,
+which is only looked up once you use the change. The forecast is for
 one hour at each stop, not an official storm warning. A quote proves the words are in the guide,
 not that the model understood them.
 

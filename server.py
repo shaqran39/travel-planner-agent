@@ -7,7 +7,9 @@ It serves the website (the files in static/) and one API:
   POST /api/suggest  with JSON {"text", "near"}: places that match the text
   POST /api/plan     with JSON {"start", "destination", "date", "time", "arrive_by"}
                      and maybe "test_weather" ("storm" or "rain", for demos)
-  POST /api/change   with JSON {"trip_id", "suggestion"}: use a suggested change
+  POST /api/change   with JSON {"trip_id", "suggestion", "later"}: use a suggested
+                     change, and leave later if "later" is true
+  POST /api/undo     with JSON {"trip_id", "changes"}: undo the last of that many changes
 The plan is streamed as one JSON message per line ("NDJSON"):
   {"type": "progress", "step": "...", "message": "..."}   (many, while working)
   {"type": "result", "trip": {...}}                       (once, when it's planned)
@@ -17,11 +19,13 @@ The plan is streamed as one JSON message per line ("NDJSON"):
 After the result, if rain or storms are likely at a stop that may be outdoors, the
 weather agent (weather_agent.py) looks at those stops:
   {"type": "checking"}
-  {"type": "suggestion", "suggestion": {...}}             (one per stop)
+  {"type": "suggestion", "suggestion": {...}}             (one per stop, and again
+                                                           when its times are updated)
+  {"type": "withdrawn", "id": 3}                          (it doesn't fit any more)
   {"type": "check_error", "message": "..."}               (if the agent can't work)
   {"type": "checked"}
-A suggestion never changes the trip. Only /api/change does, when the visitor asks
-for it. It answers with the same kinds of messages, or with
+A suggestion never changes the trip. Only /api/change and /api/undo do, when the
+visitor asks for it. They answer with the same kinds of messages, or with
   {"type": "change_error", "message": "..."}              (the trip stays as it was)
 The stops' descriptions follow as soon as each one is ready (saved ones first):
   {"type": "description", "stop": 1, "found": true, "text": "...", ...}
@@ -57,8 +61,9 @@ from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
 from trip import MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, clock_text, plan_day
 from weather import WeatherServiceError, describe, get_weather, rain_likely, weather_kind
-from weather_agent import (Cancelled, _forecasts, apply_change, explain_steps,
-                           find_change_problems, look_after_stop, needs_check, pretend_weather)
+from weather_agent import (Cancelled, _forecasts, add_weather, early_stops, explain_steps,
+                           find_change_problems, leave_later, look_after_stop, needs_check,
+                           pretend_weather)
 
 STATIC = Path(__file__).parent / "static"
 MAP_LINE_TOLERANCE_KM = 0.02  # route line for the map: within 20 m of the real road
@@ -104,6 +109,12 @@ class TripRequest(BaseModel):
 class ChangeRequest(BaseModel):
     trip_id: str = Field(max_length=40)
     suggestion: int = Field(ge=0)
+    later: bool = False  # use the later departure that was offered
+
+
+class UndoRequest(BaseModel):
+    trip_id: str = Field(max_length=40)
+    changes: int = Field(ge=1)  # how many there are now, so a double click undoes one
 
 
 class SuggestRequest(BaseModel):
@@ -129,11 +140,27 @@ class Trip:
         self.outdated = set()    # ids of suggestions that no longer fit the trip
         self.used = set()        # ids of suggestions the visitor used
         self.changes = []        # the changes made, in words
+        self.previews = {}       # id -> the plans you'd get, see _preview
+        self.history = []        # how it was before each change, for Undo
         self.lock = threading.Lock()  # one change at a time
         self.last_used = monotonic()
 
     def stops(self):
         return [row["stop"] for row in self.plan["rows"]]
+
+    def remember_state(self):
+        """Save how the trip is now, just before a change."""
+        self.history.append({"plan": self.plan, "used": set(self.used),
+                             "outdated": set(self.outdated), "changes": self.changes,
+                             "previews": dict(self.previews), "records": len(self.records)})
+
+    def undo(self):
+        """Go back to how the trip was before the last change."""
+        old = self.history.pop()
+        self.plan = dict(old["plan"])  # a copy, so work for the older plan stays cancelled
+        self.used, self.changes, self.previews = old["used"], old["changes"], old["previews"]
+        # Suggestions made since then were for the changed trip.
+        self.outdated = old["outdated"] | set(range(old["records"], len(self.records)))
 
     def current(self):
         """The suggestions that still count: (id, record) pairs."""
@@ -192,6 +219,46 @@ def _place_json(place, moment, weather, home):
     }
 
 
+def _preview(plan, record):
+    """What a swap or skip would do to this plan: {"now": the changed plan,
+    "later": the same with a later departure, or None}. "later" is only there if
+    you'd be too early for a stop. None if the change doesn't fit."""
+    now = find_change_problems(plan, record)[0]
+    if now is None:
+        return None
+    return {"now": now, "later": leave_later(now) if early_stops(now) else None}
+
+
+def _preview_json(plan, record, preview):
+    """The new times, for the visitor to see before choosing."""
+    home = plan["departure"].tzname()
+    before = {row["stop"]["name"]: (row["arrive_at"], weather)
+              for row, weather in zip(plan["rows"], plan["weather"][1:])}
+
+    def clock(moment, weather):  # in the local time of the place
+        zone = weather["local_time"].tzinfo if weather else moment.tzinfo
+        return clock_text(moment.astimezone(zone), None, home)
+
+    def option(new_plan):
+        times = []
+        for row in new_plan["rows"]:
+            name = row["stop"]["name"]
+            was, weather = before.get(name, (None, before[record["stop"]][1]))
+            times.append({"name": name, "before": was and clock(was, weather),
+                          "after": clock(row["arrive_at"], weather)})
+        end = plan["weather"][-1]
+        times.append({"name": plan["end"]["label"], "before": clock(plan["arrival"], end),
+                      "after": clock(new_plan["arrival"], end)})
+        return {"leave": f"{new_plan['departure']:%H:%M}",
+                "times": [t for t in times if t["before"] != t["after"]],
+                "early": [{"name": row["stop"]["name"], "arrive": f"{row['arrive_at']:%H:%M}"}
+                          for row in early_stops(new_plan)]}
+
+    return {"now": option(preview["now"]),
+            "later": preview["later"] and option(preview["later"]),
+            "arrive_by": f"{plan['latest']:%H:%M}"}
+
+
 def _suggestion_json(trip, number, record):
     """One suggestion of the weather agent, with its steps in plain English."""
     names = [stop["name"] for stop in trip.stops()]
@@ -208,6 +275,8 @@ def _suggestion_json(trip, number, record):
         "reason": record["reason"],
         "new_place": place and {"name": place["name"], "about": place["description"],
                                 "setting": place["setting"]},
+        "preview": (_preview_json(trip.plan, record, trip.previews[number])
+                    if number in trip.previews and number not in trip.used else None),
         "steps": explain_steps(record),
     }
 
@@ -317,6 +386,31 @@ def _stops_to_check(trip):
     return [p for p in needs_check(trip.plan) if trip.stops()[p]["name"] not in done]
 
 
+def _update_previews(trip, plan, send, cancelled):
+    """After a change, work out the new times for the suggestions that are still
+    open, and withdraw the ones that no longer fit."""
+    try:
+        for number, record in trip.current():
+            if record["decision"] == "keep" or number in trip.used or number in trip.previews:
+                continue
+            if cancelled():
+                return
+            preview = _preview(plan, record)
+            with trip.lock:
+                if cancelled():
+                    return
+                if preview:
+                    trip.previews[number] = preview
+                    message = {"type": "suggestion",
+                               "suggestion": _suggestion_json(trip, number, record)}
+                else:
+                    trip.outdated.add(number)
+                    message = {"type": "withdrawn", "id": number}
+            send(message)
+    except (RouteServiceError, requests.RequestException):
+        send({"type": "check_error", "message": "The route service isn't answering."})
+
+
 def _check_stops(trip, plan, positions, send, cancelled):
     """Ask the agent about these stops, and send each suggestion when it's ready."""
     try:
@@ -324,10 +418,13 @@ def _check_stops(trip, plan, positions, send, cancelled):
             taken = [r["new_stop"] for _, r in trip.current() if r["new_stop"]]
             record = look_after_stop(plan, position, plan["weather"][position + 1],
                                      trip.forecast, taken, cancelled)
+            preview = _preview(plan, record) if record["decision"] != "keep" else None
             with trip.lock:
                 if cancelled():  # the trip was changed in the meantime
                     return
                 trip.records.append(record)
+                if preview:
+                    trip.previews[len(trip.records) - 1] = preview
                 message = _suggestion_json(trip, len(trip.records) - 1, record)
             send({"type": "suggestion", "suggestion": message})
     except Cancelled:
@@ -358,6 +455,7 @@ def _after_the_trip(trip, plan, send, visitor_left):
             send(_description_json(number, saved))
         else:
             waiting.append((number, row["stop"]))
+    _update_previews(trip, plan, send, cancelled)
     positions = _stops_to_check(trip)
     if positions:
         send({"type": "checking"})
@@ -383,7 +481,7 @@ def _use_test_weather(trip):
         trip.plan = {**trip.plan, "weather": _forecasts(trip.plan, trip.forecast)}
 
 
-def _change_in_background(trip, number, send, visitor_left):
+def _change_in_background(trip, number, later, send, visitor_left):
     """Use one suggestion: change the trip, then carry on as after planning."""
     progress_reporter.set(lambda message: None)
     try:
@@ -393,29 +491,36 @@ def _change_in_background(trip, number, send, visitor_left):
                 send({"type": "change_error",
                       "message": "This suggestion can't be used any more. Your trip hasn't changed."})
                 return
-            plan, problems, warnings = apply_change(trip.plan, record, trip.forecast)
+            preview = trip.previews.get(number)  # only what the visitor has seen
+            plan = preview and preview["later" if later else "now"]
             if plan is None:
                 send({"type": "change_error", "message":
-                      f"This change doesn't fit any more: {'; '.join(problems)}. Your trip hasn't changed."})
+                      "This change doesn't fit any more. Your trip hasn't changed."})
                 return
-            # Other suggestions were made for the old times. Forget the ones that
-            # don't fit now; those stops are checked again if they still need it.
+            plan = add_weather(plan, trip.forecast)
+            # Forget suggestions for stops with other weather at the new time. Those
+            # stops are checked again if they still need it.
             outdated = set()
             weather = {row["stop"]["name"]: rain_likely(w)
                        for row, w in zip(plan["rows"], plan["weather"][1:])}
             for i, other in trip.current():
                 if i == number or i in trip.used:
                     continue
-                if (weather.get(other["stop"]) != other["problem"] or other["decision"] == "swap"
-                        and find_change_problems(plan, other)[0] is None):
+                if weather.get(other["stop"]) != other["problem"]:
                     outdated.add(i)
-            trip.plan = plan
+            left_at = trip.plan["departure"]
+            trip.remember_state()
+            trip.plan, trip.previews = plan, {}  # _update_previews fills them again
             trip.used.add(number)
-            trip.outdated |= outdated
+            trip.outdated = trip.outdated | outdated
             text = (f"Swapped {record['stop']} for {record['new_stop']}." if record["new_stop"]
                     else f"Skipped {record['stop']}.")
-            if warnings:
-                text += f" You're earlier now: {'; '.join(warnings)}. Leaving later may help."
+            if later:
+                text += f" You leave at {plan['departure']:%H:%M} instead of {left_at:%H:%M}."
+            early = early_stops(plan)
+            if early:
+                text += " You'll probably be too early for " + " and ".join(
+                    f"{row['stop']['name']} ({row['arrive_at']:%H:%M})" for row in early) + "."
             trip.changes = trip.changes + [text]
             message = {"type": "result", "trip": trip_json(trip)}
         send(message)
@@ -427,6 +532,24 @@ def _change_in_background(trip, number, send, visitor_left):
         traceback.print_exc()
         send({"type": "change_error",
               "message": "Something went wrong on our side. Your trip hasn't changed."})
+    finally:
+        send(None)  # the end
+
+
+def _undo_in_background(trip, changes, send, visitor_left):
+    """Bring back the trip as it was before the last change, then carry on."""
+    try:
+        with trip.lock:
+            if len(trip.changes) != changes:
+                send({"type": "change_error", "message": "There's nothing to undo here any more."})
+                return
+            trip.undo()
+            plan, message = trip.plan, {"type": "result", "trip": trip_json(trip)}
+        send(message)
+        _after_the_trip(trip, plan, send, visitor_left)
+    except Exception:
+        traceback.print_exc()
+        send({"type": "change_error", "message": "Something went wrong on our side."})
     finally:
         send(None)  # the end
 
@@ -546,9 +669,19 @@ async def plan(request: TripRequest):
     return _stream(_plan_in_background, request)
 
 
-@app.post("/api/change")
-async def change(request: ChangeRequest):
-    trip = _recall(request.trip_id)
+def _recall_or_404(trip_id):
+    trip = _recall(trip_id)
     if trip is None:
         raise HTTPException(404, "This trip isn't in memory any more.")
-    return _stream(_change_in_background, trip, request.suggestion)
+    return trip
+
+
+@app.post("/api/change")
+async def change(request: ChangeRequest):
+    trip = _recall_or_404(request.trip_id)
+    return _stream(_change_in_background, trip, request.suggestion, request.later)
+
+
+@app.post("/api/undo")
+async def undo(request: UndoRequest):
+    return _stream(_undo_in_background, _recall_or_404(request.trip_id), request.changes)

@@ -682,6 +682,17 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
   overflow-wrap: anywhere;
 }
 .suggestion__title { font-weight: 700; color: var(--green-dark); }
+.preview { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--green-line); }
+.preview__title, .leave-options legend { font-weight: 600; }
+.preview .rain-warning { margin: 0 0 8px; }
+.new-times { display: grid; gap: 4px; }
+.new-times li { display: flex; justify-content: space-between; gap: 12px; }
+.new-times__clock { flex: none; font-variant-numeric: tabular-nums; }
+.leave-options { margin: 0; padding: 0; border: 0; min-width: 0; }
+.leave-options legend { padding: 0; }
+.leave-options label { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+.leave-options input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--green); }
+#undo { margin-top: 10px; }
 .suggestion__buttons { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 8px; }
 .suggestion--kept { display: block; background: var(--surface-muted); border-color: var(--border); color: var(--text-muted); }
 .suggestion--kept .popup__link { margin-top: 0; padding-block: 8px; }
