@@ -344,6 +344,30 @@ which is only looked up once you use the change. The forecast is for
 one hour at each stop, not an official storm warning. A quote proves the words are in the guide,
 not that the model understood them.
 
+```powershell
+python stop_agent.py --runs 3 --date 30/12/2026
+```
+
+The second AI agent, the stop finder. It isn't on the website yet. The planner ranks places by
+Wikipedia page views; this agent chooses from the same shortlist with evidence from the travel
+guides. This is agentic RAG: for each section of the drive, the model writes its own search,
+judges the results, and searches again with other words if they aren't good enough (at most
+3 searches). Then it chooses a place, with a quote and a reason.
+
+The code checks that the place is on the shortlist, that the quote is really in the guide and is
+about that place, and that the reason claims nothing the text doesn't say. If the evidence is weak,
+the current planner's choice stays. The planner then fits everything into the day: time, route and
+opening hours are never up to the model. Only confirmed hours can take a place off the shortlist.
+The model isn't shown any hours. The planner does still use guessed hours to make the timetable.
+Every step is printed in plain English.
+
+Result on the test trip (Sydney Town Hall to Parliament House, 30 December 2026, 8:00 to 19:00):
+**it doesn't beat the current planner yet.** All 3 runs ended with the same 6 stops, and took 308 to
+362 seconds instead of 11. The agent did choose other places, such as the Australian Botanic Garden
+Mount Annan (3 of 3 runs), Bungonia National Park (2 of 3) and an attraction near Canberra (2 of 3), but they
+didn't fit the day without losing other stops, or weren't open yet. The guides say nothing about
+most of the shortlisted places, and its choices vary between runs.
+
 ## Data sources and credits
 
 - Suggestions and place search on the website: [Photon](https://photon.komoot.io/) by

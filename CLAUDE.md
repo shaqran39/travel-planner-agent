@@ -34,6 +34,9 @@ Portfolio goal: show AI agents, RAG and agentic RAG.
    swap, keep or skip, and only the visitor changes the trip. Storm test:
    open the site with ?test-weather=storm.
 
+   The stop finder (stop_agent.py, agentic RAG) works in the terminal only. In the
+   test it didn't beat the current planner, so it isn't on the website.
+
    Opening hours on the day of the trip come from opening.py (OpenStreetMap,
    or a guess marked "Hours not confirmed").
 

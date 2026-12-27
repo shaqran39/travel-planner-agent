@@ -24,6 +24,7 @@ MAX_EXTRA_DRIVE_MINUTES = 45  # a stop may add at most this much driving
 SAFETY_MINUTES = 3           # keep this much free, as times are rounded
 DEFAULT_ARRIVE_BY = time(19, 0)
 STOPS_PER_SECTION = 2        # at most this many in each eighth of the drive, for variety
+FAVOURITE_POINTS = 1         # extra points for a favourite: worth one more stop
 SPARE_TIME_MINUTES = 90      # mention time left over if it's at least this much
 MIN_TRIP_KM = 0.5            # closer than this is the same place
 
@@ -125,14 +126,14 @@ def check_departure(departure):
 
 # ---------- Choosing the stops ----------
 
-def choose_stops(good_stops, start, end, departure, minutes):
+def choose_stops(good_stops, start, end, departure, minutes, favourites=()):
     """Pick the stops that make the best day in this many minutes, driving
     after departure, driving included. Returns them in driving order.
     good_stops must be sorted with the best first, and have their "hours".
 
     Every stop counts for 1 point, plus up to about 1 more for being popular.
     So more stops usually win, but not by swapping a favourite for two that
-    hardly anyone visits.
+    hardly anyone visits. The names in favourites (from stop_agent.py) count for more.
     """
     per_section, options = {}, []
     for stop in good_stops:
@@ -170,8 +171,9 @@ def choose_stops(good_stops, start, end, departure, minutes):
             stop = options[here - 1]
             if leg(0, here) + leg(here, last) - leg(0, last) > MAX_EXTRA_DRIVE_MINUTES:
                 continue
-            points, cost, visit = 1 + math.log10(1 + stop["page_views"]) / 3, (
-                PARKING_MINUTES + MINUTES_PER_STOP), [stop]
+            points = 1 + math.log10(1 + stop["page_views"]) / 3
+            points += FAVOURITE_POINTS if stop["name"] in favourites else 0
+            cost, visit = PARKING_MINUTES + MINUTES_PER_STOP, [stop]
         else:
             points, cost, visit = 0, 0, []
         for before in range(here):
@@ -184,6 +186,28 @@ def choose_stops(good_stops, start, end, departure, minutes):
     # The most points; if that's equal, the shortest day.
     ways = sorted(best[last].items(), key=lambda way: (-way[1][0], way[0]))
     return ways[0][1][1] if ways else []
+
+
+def fit_stops(options, direct, start, end, departure, latest, favourites=()):
+    """Choose the stops that fit, and work out the real drive through them.
+    options: see choose_stops. direct: the route without stops. Returns (route,
+    rows, arrival, totals), see plan_times."""
+    minutes = (latest.timestamp() - departure.timestamp()) / 60 - SAFETY_MINUTES
+    while True:
+        stops = choose_stops(options, start, end, departure, minutes, favourites)
+        route = direct
+        if stops:  # the real drive, through every stop
+            say("Working out the drive through the stops...")
+            route = get_route(start["latitude"], start["longitude"], end["latitude"],
+                              end["longitude"], [(s["latitude"], s["longitude"]) for s in stops])
+            if route is None:
+                raise RouteServiceError("No route through the stops.")
+        rows, arrival, totals = plan_times(route, stops, departure)
+        # Rare: the real drive differs so much that a place is closed. Choose without it.
+        closed = [r["stop"] for r in rows if not is_open(r["stop"], r["arrive_at"], r["leave_at"])]
+        if not closed:
+            return route, rows, arrival, totals
+        options = [s for s in options if s not in closed]
 
 
 # ---------- Working out the times ----------
@@ -298,8 +322,8 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
     or not enough time to drive it. Otherwise returns a dict with "latest" (the
     arrive_by moment), "stops_note" (a message about the stops, or None),
     "route" (through all the stops), "rows" (one per stop, see plan_times), "arrival", "totals", "weather" (start, each stop, destination; None if unavailable),
-    "weather_error" (a message, or None) and "shortlist" (other places along the
-    way, see find_stops; weather_agent.py picks its alternatives from it).
+    "weather_error" (a message, or None), "shortlist" and "good" (other places along
+    the way, see find_stops; both agents choose from them) and "direct_route" (no stops).
     Progress messages go through stops.say().
     """
     say("Getting the driving route...")
@@ -327,29 +351,15 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
     good = found["good"]
     add_hours(good + [p for section in found["shortlist"] for p in section["options"]],
               departure.date())
-    direct, options = route, good
-    while True:
-        stops = choose_stops(options, start, end, departure, minutes - SAFETY_MINUTES)
-        route = direct
-        if stops:  # the real drive, through every stop
-            say("Working out the drive through the stops...")
-            route = get_route(start["latitude"], start["longitude"], end["latitude"],
-                              end["longitude"], [(s["latitude"], s["longitude"]) for s in stops])
-            if route is None:
-                raise RouteServiceError("No route through the stops.")
-        rows, arrival, totals = plan_times(route, stops, departure)
-        # Rare: the real drive differs so much that a place is closed. Choose without it.
-        closed = [r["stop"] for r in rows if not is_open(r["stop"], r["arrive_at"], r["leave_at"])]
-        if not closed:
-            break
-        options = [s for s in options if s not in closed]
+    direct = route
+    route, rows, arrival, totals = fit_stops(good, direct, start, end, departure, latest)
 
     spare = round((latest - arrival).total_seconds() / 60)
     stops_note = None
     if not good:
         stops_note = ("We found no well-known sights along this route that are worth a "
                       "detour, so this is just the drive.")
-    elif not stops:
+    elif not rows:
         stops_note = ("There's no time for a stop if you want to arrive by "
                       f"{latest:%H:%M}. Leave earlier or arrive later to add some.")
     elif spare >= SPARE_TIME_MINUTES:
@@ -371,7 +381,8 @@ def plan_trip(start, end, departure, arrive_by=DEFAULT_ARRIVE_BY):
 
     return {"latest": latest, "stops_note": stops_note, "route": route, "rows": rows,
             "arrival": arrival, "totals": totals, "weather": weather,
-            "weather_error": weather_error, "shortlist": found["shortlist"]}
+            "weather_error": weather_error, "shortlist": found["shortlist"],
+            "good": good, "direct_route": direct}
 
 
 class TripProblem(Exception):
