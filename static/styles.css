@@ -638,6 +638,7 @@ input[type="date"], input[type="time"] { -webkit-appearance: none; appearance: n
   background: var(--surface);
 }
 .tag .icon { width: 15px; height: 15px; }
+.tag--unsure { border-style: dashed; font-weight: 400; }
 
 .weather {
   margin-top: 10px;

@@ -368,7 +368,9 @@ function stopItem(stop) {
       select,
       storyLoading(stop),
       el("div", { class: "tags" }, settingTag(stop.setting),
-        el("span", { class: "tag" }, icon("clock"), `Stay ${stop.stay_minutes} min, leave ${stop.leave}`)),
+        el("span", { class: "tag" }, icon("clock"), `Stay ${stop.stay_minutes} min, leave ${stop.leave}`),
+        el("span", { class: "tag" }, icon("clock"), stop.hours),
+        stop.hours_confirmed ? null : el("span", { class: "tag tag--unsure" }, "Hours not confirmed")),
       weatherBlock(stop.weather),
       rainWarning(stop.weather),
       el("div", { "data-suggestion": stop.number }),
@@ -411,7 +413,7 @@ function previewBlock(suggestion, choose) {
   const show = (isLater) => {
     const option = isLater ? later : now;
     times.replaceChildren(...option.early.map((stop) => el("p", { class: "rain-warning" }, icon("clock"),
-      `Too early: you'd reach ${stop.name} at ${stop.arrive}, and it probably opens around 9:00.`)),
+      `Too early: you'd reach ${stop.name} at ${stop.arrive}, ${stop.confirmed ? "but it opens at" : "but it probably opens around"} ${stop.opens}.`)),
     newTimes(option));
     choose(isLater);
   };
@@ -627,6 +629,11 @@ function renderTrip(trip, undone = false) {
       "The weather service didn't answer, so the plan is shown without weather."));
   }
   if (trip.stops_note) result.append(el("p", { class: "notice" }, icon("info"), trip.stops_note));
+
+  if (trip.holidays.length) {
+    result.append(el("p", { class: "notice" }, icon("info"),
+      `Public holiday: ${trip.holidays.join(", ")}. Some places may be closed or have other hours.`));
+  }
 
   result.append(el("p", { class: "notice", id: "checking", role: "status", hidden: true },
     el("span", { class: "spinner", "aria-hidden": "true" }), "Checking the weather at your stops…"));

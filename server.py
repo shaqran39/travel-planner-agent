@@ -57,6 +57,7 @@ from pydantic import BaseModel, Field
 import places
 from describe import describe_stops, saved_description
 from guides import GuideError
+from opening import hours_text
 from route import RouteServiceError
 from stops import ServiceBusyError, progress_reporter, simplify
 from trip import MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, clock_text, plan_day
@@ -251,7 +252,9 @@ def _preview_json(plan, record, preview):
                       "after": clock(new_plan["arrival"], end)})
         return {"leave": f"{new_plan['departure']:%H:%M}",
                 "times": [t for t in times if t["before"] != t["after"]],
-                "early": [{"name": row["stop"]["name"], "arrive": f"{row['arrive_at']:%H:%M}"}
+                "early": [{"name": row["stop"]["name"], "arrive": f"{row['arrive_at']:%H:%M}",
+                           "opens": f"{row['opens']:%H:%M}",
+                           "confirmed": row["stop"]["hours"]["confirmed"]}
                           for row in early_stops(new_plan)]}
 
     return {"now": option(preview["now"]),
@@ -297,6 +300,8 @@ def trip_json(trip):
             "description": stop["description"],
             "kind": stop["kind"],
             "setting": stop["setting"],
+            "hours": hours_text(stop),
+            "hours_confirmed": stop["hours"]["confirmed"],
             "url": stop["url"],
             "link_name": "Wikipedia" if "wikipedia.org" in stop["url"] else "OpenStreetMap",
             "lat": stop["latitude"],
@@ -319,6 +324,7 @@ def trip_json(trip):
         "timezone": home,
         "arrive_by": f"{plan['latest']:%H:%M}",
         "stops_note": plan["stops_note"],
+        "holidays": sorted({stop["hours"]["holiday"] for stop in trip.stops()} - {None}),
         "distance_km": round(route["distance_km"]),
         "drive_minutes": totals["drive"],
         "parking_minutes": totals["parking"],
@@ -519,8 +525,10 @@ def _change_in_background(trip, number, later, send, visitor_left):
                 text += f" You leave at {plan['departure']:%H:%M} instead of {left_at:%H:%M}."
             early = early_stops(plan)
             if early:
-                text += " You'll probably be too early for " + " and ".join(
-                    f"{row['stop']['name']} ({row['arrive_at']:%H:%M})" for row in early) + "."
+                text += " You'll be too early for " + " and ".join(
+                    f"{row['stop']['name']} (you arrive at {row['arrive_at']:%H:%M}, "
+                    f"{'it opens at' if row['stop']['hours']['confirmed'] else 'usual opening time'} "
+                    f"{row['opens']:%H:%M})" for row in early) + "."
             trip.changes = trip.changes + [text]
             message = {"type": "result", "trip": trip_json(trip)}
         send(message)

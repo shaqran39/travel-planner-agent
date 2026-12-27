@@ -31,6 +31,7 @@ Here in the terminal, every suggestion is used straight away.
 
 import argparse
 import json
+import math
 import re
 import time
 from datetime import datetime, timedelta
@@ -41,10 +42,11 @@ import requests
 from describe import WRITING_MODEL, _sentences, find_guide_text
 from guides import OLLAMA_URL, GuideError, closed_in_guides, prepare_guides
 from indoor import judge_setting
+from opening import hours_text, is_open, opens_later
 from route import RouteServiceError, get_drive_minutes, get_route
 from stops import ServiceBusyError, _distance_km, say
-from trip import (CLOSES_AT_NIGHT, MINUTES_PER_STOP, PARKING_MINUTES, VISITING_HOURS,
-                  TripProblem, parse_time, plan_day, plan_times)
+from trip import (MINUTES_PER_STOP, PARKING_MINUTES, TripProblem, parse_time, plan_day,
+                  plan_times)
 from weather import WeatherServiceError, describe, get_weather, rain_likely
 
 AGENT_MODEL = WRITING_MODEL  # the same model that writes the descriptions
@@ -59,6 +61,7 @@ NEARBY_KM = 30           # how far away (straight line) an alternative may be
 MAX_ALTERNATIVES = 6
 MAX_GUIDE_WORDS = 120    # guide text shown to the model, to save room
 HAS_INDOOR = ("indoor", "both")  # settings with a real indoor part
+STAY = timedelta(minutes=MINUTES_PER_STOP)
 
 
 # ---------- What the model is told ----------
@@ -79,6 +82,8 @@ Rules:
 conversation. It must mention the rain or the storm.
 - In a thunderstorm it is never fine to be outside. Never suggest that it is."""
 
+# Added to the rule in a storm, if the stop has an indoor part. check_decision enforces it.
+STAIRS_RULE = " Stairs or climbing are not a reason to swap it."
 # Only the rule for this stop goes in the instructions. With all of them, the model
 # sometimes said "we don't know" about a stop that is outdoors on the map.
 OUTDOOR_RULE = ("The stop is outdoors. That is certain. Swap it if there is a suitable place. "
@@ -162,6 +167,7 @@ class StopHelper:
         self.judgements = {}    # name -> answer of indoor.py, for unknown settings
         self.setting = self.setting_of(self.stop)
         self.has_looked = False  # has it used find_alternatives yet?
+        self.stairs = False     # did it want to swap because of stairs?
         self.used = set()       # tool calls already made
 
     def run(self, name, arguments):
@@ -226,7 +232,7 @@ class StopHelper:
                 elif self.setting_of(place) not in HAS_INDOOR:
                     problem = "no known indoor part"
             if problem:
-                left_out[place["name"]] = problem
+                left_out[place["name"]] = problem.replace(f"{place['name']} isn't", "it isn't")
                 continue
             self.alternatives[place["name"]] = place
             listed.append({
@@ -314,13 +320,11 @@ def _time_problems(visits, arrival, latest):
     if arrival > latest:
         problems.append(f"the trip would end at {arrival:%H:%M}, after the arrive-by time of "
                         f"{latest:%H:%M}")
-    opens, closes = VISITING_HOURS
     for stop, arrive_at in visits:
-        arrive = arrive_at.hour * 60 + arrive_at.minute
-        if stop["kind"] in CLOSES_AT_NIGHT and not (
-                opens <= arrive and arrive + MINUTES_PER_STOP <= closes):
-            problems.append(f"arriving at {stop['name']} at {arrive_at:%H:%M} is probably too "
-                            f"{'early' if arrive < opens else 'late'} for a visit")
+        if not is_open(stop, arrive_at, arrive_at + STAY):
+            sure = "" if stop["hours"]["confirmed"] else ", hours not confirmed"
+            problems.append(f"{stop['name']} isn't open for the whole visit if you arrive at "
+                            f"{arrive_at:%H:%M}: {hours_text(stop).lower()}{sure}")
     return problems
 
 
@@ -356,6 +360,12 @@ def check_decision(helper, answer):
                 return ["the agent didn't look for alternatives before keeping the stop"], None
         return [], None
 
+    if helper.problem == "storm" and helper.setting in HAS_INDOOR:
+        # Once stairs were the reason, another try can't hide that behind new words.
+        helper.stairs = helper.stairs or bool(SAYS_STAIRS.search(str(answer.get("reason") or "")))
+        if helper.stairs:
+            return ["stairs are not a good enough reason to swap a stop with an indoor part, "
+                    "so keep it"], None
     name = answer.get("new_place") or ""
     new_stop = next((p for p in helper.alternatives.values() if _same_text(p["name"], name)), None)
     if new_stop is None:
@@ -394,6 +404,7 @@ DENIES = re.compile(r"\b(no|not|without|little|isn't|won't|unlikely)\b[^,.;]{0,2
 PLAYS_DOWN = re.compile(r"\b(fine|safe|safely|ok|okay|enjoy\w*|pleasant\w*|mild|despite|although|"
                         r"though|anyway|still|brave|face|worth|harmless|manageable)\b", re.I)
 
+SAYS_STAIRS = re.compile(r"\b(stairs?|stairway|staircases?|steps|climb\w*)\b", re.I)
 # It's a suggestion: the traveller decides.
 ORDERS = re.compile(r"\b(must|have to|has to|need to)\b", re.I)
 # Not allowed when we do know whether the stop is indoor or outdoor.
@@ -483,9 +494,11 @@ def look_after_stop(plan, position, weather, forecast=get_weather, taken=(),
         setting = "both (it has a real indoor part)"
     if judgement and judgement["inside_quote"]:
         setting += f'. Its travel guide says: "{judgement["inside_quote"]}"'
+    rule = SETTING_RULES[helper.setting]
+    if helper.problem == "storm" and helper.setting in HAS_INDOOR:
+        rule += STAIRS_RULE
     messages = [
-        {"role": "system", "content": INSTRUCTIONS.format(
-            setting_rule=SETTING_RULES[helper.setting])},
+        {"role": "system", "content": INSTRUCTIONS.format(setting_rule=rule)},
         {"role": "user", "content":
             f"Stop: {stop['name']}\nAbout: {stop['description']} ({stop['kind']})\n"
             f"Setting: {setting}\nWikipedia views per month: {stop['page_views']}\nArrival: {arrive_at:%H:%M}\n"
@@ -617,16 +630,17 @@ def add_weather(new_plan, forecast):
 # ---------- Too early for a stop ----------
 
 def early_stops(plan):
-    """The rows of stops you'd reach before they probably open."""
-    return [row for row in plan["rows"] if row["stop"]["kind"] in CLOSES_AT_NIGHT
-            and row["arrive_at"].hour * 60 + row["arrive_at"].minute < VISITING_HOURS[0]]
+    """The rows of stops you'd reach before they open (or open again), each with
+    "opens" added."""
+    found = [(row, opens_later(row["stop"], row["arrive_at"], STAY)) for row in plan["rows"]]
+    return [{**row, "opens": opens} for row, opens in found if opens]
 
 
 def leave_later(plan):
     """The same plan with a later departure, so that no stop is reached before it
     opens. None if that doesn't work, because you'd arrive after your arrive-by
     time or another stop would be closed by then."""
-    needed = max(VISITING_HOURS[0] - row["arrive_at"].hour * 60 - row["arrive_at"].minute
+    needed = max(math.ceil((row["opens"].timestamp() - row["arrive_at"].timestamp()) / 60)
                  for row in early_stops(plan))
     rounded = needed + -(plan["departure"].minute + needed) % 5  # leave at 8:25, not 8:23
     for minutes in (rounded, needed):

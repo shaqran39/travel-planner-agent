@@ -573,6 +573,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
             "osm_url": f"https://www.openstreetmap.org/{e['type']}/{e['id']}",
             "title": wikipedia[3:] if wikipedia.startswith("en:") else None,
             "wikidata": tags.get("wikidata"),
+            "opening_hours": tags.get("opening_hours"),  # as text, read by opening.py
             "distance_from_road_km": _distance_km(lat, lon, *points[nearest]),
             "km_along": along[nearest],
         })
@@ -611,6 +612,9 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
         page = pages.get(c["title"])
         key = page["title"] if page else c["name"].lower()
         if key in stops:
+            # Mapped twice, with the same Wikipedia page: maybe only one has the hours.
+            if page and not stops[key]["opening_hours"]:
+                stops[key]["opening_hours"] = c["opening_hours"]
             continue
         views = page["views"] if page else 0
         stops[key] = {
@@ -620,6 +624,7 @@ def find_stops(points, number_of_stops=NUMBER_OF_STOPS):
             "description": (page["description"] if page else "") or c["kind"],
             "kind": c["kind"],
             "setting": c["setting"],
+            "opening_hours": c["opening_hours"],
             "url": page["url"] if page else c["osm_url"],
             "distance_from_road_km": round(c["distance_from_road_km"], 1),
             "km_along": round(c["km_along"], 1),

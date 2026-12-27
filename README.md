@@ -61,6 +61,8 @@ route can take a few minutes; routes planned before are much quicker). Then:
 - a timeline of the day: arrival times, each stop's description, indoor or
   outdoor, the weather with an icon, a rain warning where rain or storms are
   likely, and a link to Wikipedia; then the destination and its weather
+- each stop's opening hours on the day of the trip, with "Hours not confirmed" when they're
+  a guess, and a notice if it's a public holiday
 - a longer description of each stop, written by AI from a travel guide, with a
   link to its source. These appear one by one after the plan, about 10 seconds
   each the first time and at once when they're saved. Stops around which no
@@ -71,7 +73,7 @@ your stops" appears and the weather agent looks at those stops. Each one then ge
 suggestion: swap it for an indoor place, keep it, or skip it, with a reason. The trip only
 changes if you press **Use this change**; the times, map, weather and descriptions are then
 updated. Before that, the card shows every arrival time that would change. If you'd reach a
-museum, gallery, zoo or attraction before 9:00 (typical, not its real opening hours), it warns
+stop before it opens, it warns
 you, and offers a later departure if you'd still arrive by your chosen time. **Undo** brings
 back the trip from before the last change. **Keep my stop** leaves it alone. "How the AI decided", under the timeline, shows
 every step, including what our code rejected. On a dry day the agent isn't called.
@@ -187,8 +189,11 @@ How the stops are chosen:
   views than an old building or a city park (`GOOD_VIEWS` in `stops.py`).
 - It must bring you closer to the destination, so nothing backwards or right next
   to the start. It may add at most 45 minutes of driving.
-- Museums, galleries, zoos, theme parks and attractions are only visited from 9:00 to 17:00.
-  These are typical hours, not each place's real opening hours.
+- A place must be open for the whole visit on that day (`opening.py`). The hours come from
+  OpenStreetMap, including weekends, seasons and the public holidays of the state it's in.
+  Without hours there, we assume 9:00 to 17:00 for museums, galleries, zoos, theme parks and
+  attractions, and always open for the rest. That's marked "Hours not confirmed". So are hours
+  that don't mention public holidays, if it is one.
 - At most 2 stops in each eighth of the drive. From the rest, the script picks the
   combination that gives the best day before your arrive-by time.
 - Places that are closed for good or not open to visitors are left out, if the map data,
@@ -312,7 +317,7 @@ The agent is a loop in plain Python, without an agent framework:
 
 The code checks every decision: a new place must come from the tool's results, not be
 in the trip already, have an indoor part and not be closed, and the real drive through
-it must still arrive in time, with museums visited between 9:00 and 17:00. The reason must
+it must still arrive in time, with every stop open for the whole visit. The reason must
 mention the rain or storm, and not say what you must do. A failed check goes back to the agent once; then our code decides.
 Every step is recorded. If no such stop is likely to be wet, the AI isn't called at all.
 
@@ -323,13 +328,16 @@ Thunderstorms follow fixed rules in the code, not the model's judgement:
 - If the model can't choose a valid replacement, the code takes the most popular one that fits.
 - Advice for a stop that is kept (it has an indoor part) is written by the code: stay inside.
 - A reason that makes a storm sound harmless is rejected.
+- Stairs aren't a good enough reason to swap a stop with a known indoor part. The code
+  rejects that, and then the stop is kept.
 
 In any weather, a reason that sounds unsure is rejected if we know the stop is outdoors.
 
 In the terminal, every suggestion is used straight away. On the website, you decide.
 
-Known limits: opening hours are typical ones (9:00 to 17:00), so a good museum can be
-left out over a few minutes, and a closed place is only noticed if one of the sources
+Known limits: most places have no opening hours in OpenStreetMap (on the test trip, 1 of
+the 6 stops has them), and volunteers' hours can be out of date, so check before you go. School
+holidays and local show days aren't known. A good museum can be left out over a few minutes, and a closed place is only noticed if one of the sources
 says so in words the rules know. The model's choices still vary between runs. It can pick
 a little-known museum, and its reasons can be clumsy or slightly wrong. It's slow: about 10 to
 50 seconds per stop on the PC above. The new times on a card come without the new weather,
@@ -358,6 +366,11 @@ not that the model understood them.
   We follow its [usage policy](https://dev.overpass-api.de/overpass-doc/en/preface/commons.html):
   one combined request per trip, a User-Agent naming this app, waiting and
   retrying when the server is busy, and a local cache.
+- Opening hours: from the same OpenStreetMap data, read with
+  [opening-hours-py](https://pypi.org/project/opening-hours-py/) (MIT or Apache 2.0). Public
+  holidays per state: [holidays](https://pypi.org/project/holidays/) (MIT). The state borders in
+  `state_borders.json` are simplified from
+  © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) (ODbL).
 - Popularity, short descriptions and introductions: [Wikipedia](https://en.wikipedia.org/) and
   [Wikidata](https://www.wikidata.org/), through the free MediaWiki API
   (page views and short descriptions, 50 pages per request; full pages are
